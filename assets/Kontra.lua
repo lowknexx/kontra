@@ -8454,7 +8454,7 @@ local function AttachShotAimAssist(Context)
         local desired=delta.Unit
         local angle=math.acos(math.clamp(forward:Dot(desired),-1,1))
         if angle<.0001 or angle>math.rad(A.Settings.FOV)then return end
-        local ratio=math.min(A.Settings.Strength/100,math.rad(.65)/angle)
+        local ratio=math.clamp(A.Settings.Strength/100,.01,.5)
         local adjusted=forward:Lerp(desired,ratio).Unit
         local direction=pose:VectorToObjectSpace(adjusted)
         if direction.Z>=-.0001 then return end
