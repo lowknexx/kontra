@@ -61,6 +61,19 @@ Stage = "GUI library initialization"
 local Library = LibraryChunk()
 -- defaults and the autoload config wait until the whole menu is built (see the end of this file)
 Library.HoldAutoload = true
+-- A damaged configuration must not interrupt menu initialization.
+local OriginalLoadConfig = Library.LoadConfig
+if type(OriginalLoadConfig) == "function" then
+    Library.LoadConfig = function(self, content)
+        local ok, success, problem = pcall(OriginalLoadConfig, self, content)
+        if not ok then
+            Log("Config load failed: " .. tostring(success))
+            return false, tostring(success)
+        end
+        if not success then Log("Config load failed: " .. tostring(problem or "invalid setting; check executor console")) end
+        return success, problem
+    end
+end
 
 
 Stage = "GUI window"
@@ -3942,7 +3955,7 @@ return function(Options,Rules)
     local Adapter = Options.Adapter
     local C = {Alive=true,Errors=0,Frames=0,Settings={
         CustomFOV=false,FOV=90,PreserveZoom=true,NoShake=false,
-        ThirdPerson=false,Distance=8,Height=0.5,Shoulder=0,Smoothness=0.08,Collision=true,ShowViewmodel=false,HideCrosshair=false,
+        ThirdPerson=false,ThirdPersonOrbit=false,Distance=8,Height=0.5,Shoulder=0,Smoothness=0.08,Collision=true,ShowViewmodel=false,HideCrosshair=false,
         VMPositionEnabled=false,VMOffsetX=0,VMOffsetY=0,VMOffsetZ=0,VMOffsetPitch=0,VMOffsetYaw=0,VMOffsetRoll=0,
         VMChams=false,VMColor=Color3.fromRGB(90,175,255),VMMaterial="SmoothPlastic",VMTransparency=0,
         VMHidden=false,VMNoSleeves=false,VMNoGloves=false,
@@ -4054,6 +4067,7 @@ return function(Options,Rules)
         elseif type(self.Settings[key])=="boolean" then value=value==true end
         if self.Settings[key]==value then return end
         self.Settings[key]=value
+        if key=="ThirdPerson"and not value then self.Settings.ThirdPersonOrbit=false end
         if key:sub(1,2)=="VM"and Adapter and Adapter.SetViewmodel then
             if Adapter.SetViewmodelPosition and(key=="VMPositionEnabled"or key:match("^VMOffset"))then
                 Adapter:SetViewmodelPosition(self.Settings)
@@ -4067,7 +4081,7 @@ return function(Options,Rules)
         if self.NativeFOV and (key=="CustomFOV" or key=="FOV") then
             Adapter:SetFOV(self.Settings.CustomFOV,self.Settings.FOV)
         end
-        if self.NativeThirdPerson and (key=="ThirdPerson" or key=="Distance" or key=="Height"
+        if self.NativeThirdPerson and (key=="ThirdPerson" or key=="ThirdPersonOrbit" or key=="Distance" or key=="Height"
             or key=="Shoulder" or key=="Smoothness" or key=="Collision" or key=="ShowViewmodel"or key=="HideCrosshair") then
             Adapter:SetThirdPerson(self.Settings)
         end
@@ -4485,8 +4499,27 @@ return function(Context,CreateController,ViewmodelSettings)
             syncThirdPerson()
         end})
     thirdMode=thirdBind.Mode
-    Context.Library:Connect(game:GetService("UserInputService").WindowFocusReleased,function()
+    local input=game:GetService("UserInputService")
+    local orbitBind
+    orbitBind=third:Label({Name="Orbit view (hold)"}):Keybind({Name="Third person orbit",Flag="Camera_ThirdPersonOrbitBind",
+        Default=Enum.KeyCode.X,Mode="Hold",Callback=function(value)
+            local active=value==true and orbitBind and orbitBind.Mode=="Hold" and C.Settings.ThirdPerson
+                and not Context.Window.IsOpen and not input:GetFocusedTextBox()
+            C:Set("ThirdPersonOrbit",active==true)
+        end})
+    Context.Library:Connect(input.InputEnded,function(event)
+        if tostring(event.KeyCode)==orbitBind.Key or tostring(event.UserInputType)==orbitBind.Key then
+            C:Set("ThirdPersonOrbit",false)
+        end
+    end)
+    Context.Library:Connect(input.TextBoxFocused,function()
+        C:Set("ThirdPersonOrbit",false)
+        if orbitBind.Mode=="Hold"then orbitBind:Release()end
+    end)
+    Context.Library:Connect(input.WindowFocusReleased,function()
         if thirdBind.Mode=="Hold"then thirdBind:Release()end
+        if orbitBind.Mode=="Hold"then orbitBind:Release()end
+        C:Set("ThirdPersonOrbit",false)
     end)
     C.ThirdPersonToggle,C.ThirdPersonBind=thirdToggle,thirdBind
     syncThirdPerson()
@@ -4710,6 +4743,9 @@ return function(NativeFOVSource,TransitionSource,ThirdPersonSource,ViewmodelSour
             if B.OnVisualChanged then B.OnVisualChanged(model,world)end
         end})
     end
+    function B:SetCustomCharacter(preset)
+        if visualStage then visualStage:SetCustomCharacter(preset)end
+    end
     if PartOutlinesSource then uiOutlines=assert(loadstring(PartOutlinesSource))()({Parent=Options.Parent,Elevate=elevateUI})end
     local source=[[
 local signal,token,fovSource,transitionSource,thirdSource,viewmodelSource,overridesSource,policySource,crosshairSource,scopeSource,outlinesSource=...
@@ -4871,6 +4907,7 @@ function B:SetNoShake(value)
     self:Schedule();status()
 end
 function B:SetThirdPerson(value)
+    if not value.ThirdPerson then crosshair:SetThirdPerson(false,false)end
     if value.ThirdPerson then ensureThird()end
     if third then third:Configure(value)
     elseif value.ThirdPerson then signal:Fire(token,{Error="Local character visual unavailable"})end
@@ -5001,7 +5038,7 @@ fovStatus();status()
         self.NoShake=value;send("SetNoShake",tostring(value),value)
     end
     function B:SetThirdPerson(settings)
-        local value={ThirdPerson=settings.ThirdPerson==true}
+        local value={ThirdPerson=settings.ThirdPerson==true,ThirdPersonOrbit=settings.ThirdPerson==true and settings.ThirdPersonOrbit==true}
         for _,key in ipairs({"Distance","Height","Shoulder","Smoothness","Collision","ShowViewmodel","HideCrosshair"})do value[key]=settings[key]end
         local json=http:JSONEncode(value)
         if json==self.ThirdPersonJSON then return end
@@ -5071,7 +5108,7 @@ local CreateVisualStage = (function()
 -- UI-state rendering of an actor-owned, unparented cosmetic rig.
 -- Motor poses cross through live Instance references; the actor never reads protected UI.
 return function(D)
-    local S={Alive=true,Frames=0,Errors=0,Pairs={},Ordered={},Bones={},Connections={}}
+    local S={Alive=true,Frames=0,Errors=0,Pairs={},Ordered={},Bones={},Connections={},CustomRequest=0}
     local run=D.RunService or game:GetService("RunService")
     local binding="SharkHookVisualStage_"..game:GetService("HttpService"):GenerateGUID(false)
     local function elevate()if type(setthreadidentity)=="function"then pcall(setthreadidentity,8)end end
@@ -5079,6 +5116,7 @@ return function(D)
         if D.OnVisual then D.OnVisual(nil,nil)end
         if S.Model then S.Model:Destroy();S.Model=nil end
         table.clear(S.Pairs);table.clear(S.Ordered);table.clear(S.Bones);S.Root=nil
+        S.CustomRig=nil
     end
     local function disconnect()
         for _,c in ipairs(S.Connections)do c:Disconnect()end;table.clear(S.Connections)
@@ -5205,22 +5243,156 @@ return function(D)
             end
         end
     end
+    local function jointFrames(joint)
+        if joint.Kind=="Offset"then return joint.Offset,CFrame.identity end
+        if joint.Kind=="Attachment"or joint.Kind=="AnimationAttachment"then
+            local _,a=attachmentPart(joint.Attachment0)
+            local _,b=attachmentPart(joint.Attachment1)
+            return a,b
+        end
+        return joint.Source.C0,joint.Source.C1
+    end
+    local function floorHeight(parts,pose)
+        local lowest
+        for _,name in ipairs({"LeftFoot","RightFoot","Left Leg","Right Leg"})do
+            local part=parts[name]
+            local cf=part and pose[part]
+            if cf then
+                local halfHeight=(math.abs(cf.RightVector.Y)*part.Size.X
+                    +math.abs(cf.UpVector.Y)*part.Size.Y
+                    +math.abs(cf.LookVector.Y)*part.Size.Z)*.5
+                local bottom=cf.Position.Y-halfHeight
+                lowest=lowest and math.min(lowest,bottom)or bottom
+            end
+        end
+        return lowest
+    end
+    local function prepareCustomRig(customBody,map,root,copy)
+        local customRoot=map[root]
+        local rig={Root=customRoot,Body=customBody,Joints={},Pose={},Offsets={},GroundOffset=0}
+        local originals,sourceNames,targetNames={}, {}, {}
+        for original,target in pairs(map)do
+            if customBody[target]then
+                originals[target]=original
+                sourceNames[original.Name]=original
+                targetNames[target.Name]=target
+            end
+        end
+        for target in pairs(customBody)do
+            rig.Offsets[target]=customRoot.CFrame:ToObjectSpace(target.CFrame)
+        end
+        local sourceJoints,sourceRest={}, {[root]=CFrame.identity}
+        for _,joint in ipairs(S.Ordered)do
+            local a,b=jointFrames(joint)
+            if a and b then
+                sourceJoints[joint.A]=sourceJoints[joint.A]or {}
+                sourceJoints[joint.B]=sourceJoints[joint.B]or {}
+                sourceJoints[joint.A][joint.B]={A=a,B=b}
+                sourceJoints[joint.B][joint.A]={A=b,B=a}
+                local relative=a*b:Inverse()
+                if joint.Forward and sourceRest[joint.A]then sourceRest[joint.B]=sourceRest[joint.A]*relative
+                elseif not joint.Forward and sourceRest[joint.B]then sourceRest[joint.A]=sourceRest[joint.B]*relative:Inverse()end
+            end
+        end
+        local joints={}
+        for _,node in ipairs(copy:GetDescendants())do
+            local joint=makeJoint(node,customBody)
+            if joint then joints[#joints+1]=joint end
+        end
+        local known={[customRoot]=true}
+        orderJoints(joints,known,rig.Joints)
+        local targetRest={[customRoot]=CFrame.identity}
+        for _,joint in ipairs(rig.Joints)do
+            joint.RestA,joint.RestB=jointFrames(joint)
+            joint.OriginalA,joint.OriginalB=originals[joint.A],originals[joint.B]
+            local edges=joint.OriginalA and sourceJoints[joint.OriginalA]
+            local edge=edges and edges[joint.OriginalB]
+            if edge then joint.SourceA,joint.SourceB=edge.A,edge.B end
+            local relative=joint.RestA*joint.RestB:Inverse()
+            if joint.Forward and targetRest[joint.A]then targetRest[joint.B]=targetRest[joint.A]*relative
+            elseif not joint.Forward and targetRest[joint.B]then targetRest[joint.A]=targetRest[joint.B]*relative:Inverse()end
+        end
+        local sourceFloor=floorHeight(sourceNames,sourceRest)
+        local targetFloor=floorHeight(targetNames,targetRest)
+        if sourceFloor and targetFloor then rig.GroundOffset=sourceFloor-targetFloor end
+        rig.WeaponSource=sourceNames.RightHand or sourceNames["Right Arm"]
+        rig.WeaponTarget=rig.WeaponSource and map[rig.WeaponSource]
+        return rig
+    end
+    local function customPose(rig,sourcePose,root)
+        local pose=rig.Pose;table.clear(pose)
+        local visualRoot=root+Vector3.new(0,rig.GroundOffset,0)
+        pose[rig.Root]=visualRoot
+        for _,joint in ipairs(rig.Joints)do
+            local motion=CFrame.identity
+            if joint.SourceA and joint.OriginalA and joint.OriginalB then
+                local a,b=sourcePose[joint.OriginalA],sourcePose[joint.OriginalB]
+                if a and b then motion=(joint.SourceA:Inverse()*a:ToObjectSpace(b)*joint.SourceB).Rotation end
+            end
+            -- Transfer only joint rotation. The bundle's own joint offsets
+            -- determine limb placement and preserve its original proportions.
+            local relative=joint.RestA*motion*joint.RestB:Inverse()
+            if joint.Forward and pose[joint.A]then pose[joint.B]=pose[joint.A]*relative
+            elseif not joint.Forward and pose[joint.B]then pose[joint.A]=pose[joint.B]*relative:Inverse()end
+        end
+        for part,offset in pairs(rig.Offsets)do
+            if not pose[part]then pose[part]=visualRoot*offset end
+        end
+        return pose
+    end
     local function build()
         elevate();clearModel()
         local source=S.Source
         if not source or not source.Parent then return end
         ensureGUI()
-        local archivable=source.Archivable;source.Archivable=true
-        local copy=source:Clone();source.Archivable=archivable
-        assert(copy,"Could not copy the cosmetic rig")
-        local map={};mapTree(source,copy,map)
         local root=source.PrimaryPart or source:FindFirstChild("HumanoidRootPart")
-        assert(root and map[root],"Cosmetic rig has no root")
+        assert(root,"Cosmetic rig has no root")
+        local copy,map,customBody
+        map={}
+        if S.CustomTemplate then
+            copy=S.CustomTemplate:Clone()
+            local customRoot=copy:FindFirstChild("HumanoidRootPart")
+            assert(customRoot,"Custom character has no root")
+            customBody={}
+            for _,part in ipairs(copy:GetDescendants())do
+                if part:IsA("BasePart")then customBody[part]=part end
+            end
+            map[root]=customRoot
+            for _,part in ipairs(copy:GetChildren())do
+                if part:IsA("BasePart")and part~=customRoot then
+                    local original=source:FindFirstChild(part.Name,true)
+                    if original and original:IsA("BasePart")then map[original]=part end
+                end
+            end
+            -- Preserve equipped weapon rendering in the isolated visual copy.
+            local weapon=source:FindFirstChild("CurrentWeapon")
+            if weapon then
+                local weaponCopy=weapon:Clone()
+                if weaponCopy then weaponCopy.Parent=copy;mapTree(weapon,weaponCopy,map)end
+            end
+        else
+            local archivable=source.Archivable;source.Archivable=true
+            copy=source:Clone();source.Archivable=archivable
+            assert(copy,"Could not copy the cosmetic rig")
+            mapTree(source,copy,map)
+        end
+        assert(map[root],"Cosmetic rig has no root mapping")
         S.Model,S.Root,S.RootFrame=copy,root,root.CFrame
         S.Pose={}
+        local mapped={}
         for part,target in pairs(map)do
+            mapped[target]=true
             target.Anchored=true;target.CanCollide=false;target.CanTouch=false;target.CanQuery=false;target.CastShadow=false
             S.Pairs[#S.Pairs+1]={Source=part,Target=target,Offset=root.CFrame:ToObjectSpace(part.CFrame)}
+        end
+        if S.CustomTemplate then
+            local customRoot=map[root]
+            for _,part in ipairs(copy:GetDescendants())do
+                if part:IsA("BasePart")and not mapped[part]then
+                    part.Anchored=true;part.CanCollide=false;part.CanTouch=false;part.CanQuery=false;part.CastShadow=false
+                    S.Pairs[#S.Pairs+1]={Target=part,Offset=customRoot.CFrame:ToObjectSpace(part.CFrame)}
+                end
+            end
         end
         local joints={}
         for _,node in ipairs(source:GetDescendants())do
@@ -5231,6 +5403,7 @@ return function(D)
         orderJoints(joints,known,S.Ordered)
         accessoryLinks(source,map,known,joints)
         orderJoints(joints,known,S.Ordered)
+        if customBody then S.CustomRig=prepareCustomRig(customBody,map,root,copy)end
         -- The display copy is positioned exclusively by this solver, without joint physics.
         for _,node in ipairs(copy:GetDescendants())do
             if node:IsA("JointInstance")or node:IsA("WeldConstraint")or node:IsA("RigidConstraint")or node:IsA("AnimationConstraint")then node:Destroy()end
@@ -5256,9 +5429,20 @@ return function(D)
         for _,pair in ipairs(self.Bones)do
             if pair.Source.Parent and pair.Target.Parent then pair.Target.Transform=pair.Source.Transform end
         end
+        local rig=self.CustomRig
+        local replacementPose=rig and customPose(rig,pose,root)
+        local sourceHand=rig and rig.WeaponSource and (pose[rig.WeaponSource]or rig.WeaponSource.CFrame)
+        local targetHand=rig and rig.WeaponTarget and replacementPose[rig.WeaponTarget]
         for _,pair in ipairs(self.Pairs)do
             if pair.Target.Parent then
-                local cf=pose[pair.Source]or root*pair.Offset
+                local cf=(pair.Source and pose[pair.Source])or root*pair.Offset
+                if replacementPose then
+                    if rig.Body[pair.Target]then
+                        cf=replacementPose[pair.Target]
+                    elseif sourceHand and targetHand then
+                        cf=targetHand*sourceHand:ToObjectSpace(cf)
+                    end
+                end
                 if pair.Target.CFrame~=cf then pair.Target.CFrame=cf end
             end
         end
@@ -5281,6 +5465,23 @@ return function(D)
             end);self.Bound=true
         elseif not visible and self.Bound then run:UnbindFromRenderStep(binding);self.Bound=false end
     end
+    local function rebuild()
+        if not S.Source then return end
+        local ok,err=pcall(build)
+        if not ok then
+            S.Errors+=1;S.LastError=tostring(err)
+            Log("Character visual build failed: "..S.LastError)
+            if S.CustomTemplate then
+                S.CustomTemplate:Destroy();S.CustomTemplate=nil
+                local fallbackOK,fallbackError=pcall(build)
+                if not fallbackOK then
+                    S.LastError=tostring(fallbackError)
+                    Log("Default character visual build failed: "..S.LastError)
+                end
+            end
+        end
+        S:Schedule()
+    end
     local queued=false
     function S:SetSource(source)
         if self.Source==source then return end
@@ -5290,22 +5491,77 @@ return function(D)
                 if node:GetAttribute("SharkHookCosmetic")==true or queued then return end
                 queued=true;task.defer(function()
                     queued=false;if not self.Alive or self.Source~=source then return end
-                    local ok,err=pcall(build)
-                    if not ok then self.Errors+=1;self.LastError=tostring(err)end
-                    self:Schedule()
+                    rebuild()
                 end)
             end
             self.Connections={source.DescendantAdded:Connect(refresh),source.DescendantRemoving:Connect(refresh),
                 source:GetAttributeChangedSignal("SharkHookBodyVisible"):Connect(function()self:Schedule()end)}
-            local ok,err=pcall(build)
-            if not ok then self.Errors+=1;self.LastError=tostring(err)end
+            rebuild()
         end
         self:Schedule()
+    end
+    local function loadCustomTemplate(preset)
+        local players=game:GetService("Players")
+        local outfit=preset.Outfit
+        if not outfit then
+            local bundle=game:GetService("AssetService"):GetBundleDetailsAsync(preset.Bundle)
+            for _,item in ipairs(bundle.Items)do
+                if item.Type=="UserOutfit"then outfit=item.Id;break end
+            end
+        end
+        assert(outfit,"Bundle has no avatar outfit")
+        local description=players:GetHumanoidDescriptionFromOutfitIdAsync(outfit)
+        local ok,model=pcall(function()
+            description:SetAccessories({},true)
+            description.Shirt=preset.Shirt or 0
+            description.Pants=preset.Pants or 0
+            description.GraphicTShirt=preset.GraphicTShirt or 0
+            return players:CreateHumanoidModelFromDescriptionAsync(description,Enum.HumanoidRigType.R15)
+        end)
+        description:Destroy()
+        if not ok then error(model,0)end
+        assert(model and model:FindFirstChild("HumanoidRootPart"),"Avatar model generation failed")
+        for _,node in ipairs(model:GetDescendants())do
+            if node:IsA("LuaSourceContainer")or node:IsA("Animator")then node:Destroy()
+            elseif node:IsA("BasePart")then
+                node.Anchored=true;node.CanCollide=false;node.CanTouch=false;node.CanQuery=false
+            elseif node:IsA("Humanoid")then node.DisplayDistanceType=Enum.HumanoidDisplayDistanceType.None end
+        end
+        return model
+    end
+    function S:SetCustomCharacter(preset)
+        if not self.Alive then return end
+        self.CustomRequest+=1
+        local request=self.CustomRequest
+        if not preset then
+            if self.CustomTemplate then
+                self.CustomTemplate:Destroy();self.CustomTemplate=nil
+                rebuild()
+            end
+            return
+        end
+        Log("Custom character loading: "..preset.Name)
+        task.spawn(function()
+            local ok,model=pcall(loadCustomTemplate,preset)
+            if not self.Alive or self.CustomRequest~=request then
+                if ok then model:Destroy()end
+                return
+            end
+            if not ok then
+                Log("Custom character load failed: "..tostring(model))
+                return
+            end
+            if self.CustomTemplate then self.CustomTemplate:Destroy()end
+            self.CustomTemplate=model
+            rebuild()
+            if self.CustomTemplate then Log("Custom character ready: "..preset.Name)end
+        end)
     end
     function S:Clear()self:SetSource(nil)end
     function S:Destroy()
         if not self.Alive then return end
-        self.Alive=false;self:Clear();self:Schedule();disconnect()
+        self.Alive=false;self.CustomRequest+=1;self:Clear();self:Schedule();disconnect()
+        if self.CustomTemplate then self.CustomTemplate:Destroy();self.CustomTemplate=nil end
         if self.Gui then self.Gui:Destroy();self.Gui=nil end
     end
     return S
@@ -5377,12 +5633,16 @@ end
 return function(D)
     local closeCamera,smoothDistance=D.Policy.CloseCamera,D.Policy.SmoothDistance
     local P={Enabled=false,NoZoom=false,Alive=true,Frames=0,Builds=0,Errors=0,Settings={
-        Distance=8,Height=0.5,Shoulder=0,Smoothness=0.08,Collision=true,ShowViewmodel=false,HideCrosshair=false}}
+        Distance=8,Height=0.5,Shoulder=0,Smoothness=0.08,Collision=true,ShowViewmodel=false,HideCrosshair=false,ThirdPersonOrbit=false}}
     local player=game:GetService("Players").LocalPlayer
     local http=game:GetService("HttpService")
     local params=RaycastParams.new()
     params.IgnoreWater,params.RespectCanCollide=true,false
     local avatar,legs,animationTime,bodyYaw
+    local orbitBodyYaw,orbitYaw,orbitPitch
+    local function clearOrbit()
+        orbitBodyYaw,orbitYaw,orbitPitch=nil,nil,nil
+    end
     local lastId,lastTeam,lastWeapon,lastSkin,lastAgent,lastGloves
     local equipmentTeam,cachedAgent,cachedGloves
     local geometry,filterReady,lastLength,offset
@@ -5424,7 +5684,7 @@ return function(D)
         if legs then legs:Destroy();legs=nil end
         if avatar then avatar:Destroy();avatar=nil end
         bodyShown=nil
-        bodyYaw=nil;animationTime=0
+        bodyYaw=nil;animationTime=0;clearOrbit()
     end
     local function equipment()
         local text=attributeText
@@ -5469,6 +5729,7 @@ return function(D)
         avatar:SetAttribute("SharkHookBodyVisible",value)
     end
     local function pause(pose)
+        clearOrbit()
         wasPaused=true
         bodyVisible(false);restoreViewmodel()
         lastOutput,lastNative=nil,nil
@@ -5541,9 +5802,12 @@ return function(D)
         self.NeedsFrame=not enabled and self.Enabled and lastOutput~=nil
         self.Enabled=enabled
         for key in pairs(self.Settings)do if settings[key]~=nil then self.Settings[key]=settings[key]end end
+        if not self.Enabled or not self.Settings.ThirdPersonOrbit then clearOrbit()end
+        if not self.Enabled and D.Crosshair then D.Crosshair:SetThirdPerson(false,false)end
         if not self.Enabled and not self.NeedsFrame then self:Suspend()end
     end
     function P:Suspend(destroy)
+        clearOrbit()
         self.Mode=destroy and "dead"or"first"
         restoreCamera();restoreViewmodel();bodyVisible(false)
         if destroy then destroyAvatar()end
@@ -5589,9 +5853,21 @@ return function(D)
         if model then local posed,poseError=pcall(function()
             -- Only our cosmetic rig is rendered. The simulation is read-only.
             local pos=sim.Position
-            bodyYaw=sim.BodyYaw or D.Model.StepBodyYaw(bodyYaw or yaw,yaw,sim.Velocity or Vector3.zero,dt)
+            local visualYaw,visualPitch=yaw,pitch
+            if self.Enabled and self.Settings.ThirdPersonOrbit then
+                if orbitBodyYaw==nil then
+                    orbitBodyYaw=bodyYaw or sim.BodyYaw or yaw
+                    orbitYaw,orbitPitch=yaw,pitch
+                end
+                -- Keep the cosmetic body facing the starting direction while the
+                -- third-person camera continues orbiting with mouse movement.
+                bodyYaw,visualYaw,visualPitch=orbitBodyYaw,orbitYaw,orbitPitch
+            else
+                clearOrbit()
+                bodyYaw=sim.BodyYaw or D.Model.StepBodyYaw(bodyYaw or yaw,yaw,sim.Velocity or Vector3.zero,dt)
+            end
             local punch=sim._AimPunchAngle or sim.RenderAimPunchAngle or sim.AimPunchAngle or Vector3.zero
-            local rootFrame=D.Model.Pose(model,bodyYaw,pos,yaw+math.rad(punch.Y),pitch-math.rad(punch.X))
+            local rootFrame=D.Model.Pose(model,bodyYaw,pos,visualYaw+math.rad(punch.Y),visualPitch-math.rad(punch.X))
             if model.PrimaryPart.CFrame~=rootFrame then model:PivotTo(rootFrame)end
             animationTime+=dt
             if animationTime>=1/60 then
@@ -6259,16 +6535,32 @@ return function(NewOverrides)
             reticle=nextReticle
         end
         if reticle then
-            if self.ThirdPerson then owned:Set(reticle,"Visible",not self.Hidden)else owned:Release(reticle,"Visible")end
+            -- Only take ownership while hiding is explicitly requested.
+            -- Forcing Visible=true can capture a stale native hidden state and
+            -- restore it when the player returns to first person.
+            if self.ThirdPerson and self.Hidden then
+                owned:Set(reticle,"Visible",false)
+            else
+                owned:ReleaseAll()
+            end
+        else
+            owned:ReleaseAll()
         end
     end
     function X:SetThirdPerson(active,hidden)
-        active,hidden=active==true,hidden==true
-        if self.ThirdPerson==active and self.Hidden==hidden then return end
-        self.ThirdPerson,self.Hidden=active,hidden;self:Refresh()
+        active=active==true
+        hidden=active and hidden==true
+        if self.ThirdPerson==active and self.Hidden==hidden then
+            if not hidden then owned:ReleaseAll()end
+            return
+        end
+        self.ThirdPerson,self.Hidden=active,hidden
+        self:Refresh()
     end
     local added=player.DescendantAdded:Connect(function(node)
-        if node.Name=="Crosshair"then task.defer(function()X:Refresh()end)end
+        if node.Name=="Crosshair"or node.Name=="HUD"or node.Name=="GUI"then
+            task.defer(function()X:Refresh()end)
+        end
     end)
     function X:Destroy()
         if not self.Alive then return end
@@ -8335,13 +8627,19 @@ local ok,err=pcall(function()
     env.MomentumBulletTracerBridge=D
 end)
 if not ok then D.Stop()end
-signal:Fire(token,"Status",ok and "Native tracer, local impact and muzzle observers attached"or tostring(err))
+signal:Fire(token,"Status",ok and (shotCamera and "Native tracer, local impact and muzzle observers attached"or "Muzzle observer attached, but local shot camera was not found")or tostring(err))
 ]==]
     local connection=signal.Event:Connect(function(id,kind,a,b)
         if id~=token or not T.Alive or not(T.Settings.Enabled or T.OnShot)then return end
         if kind=="Status"then Log("Local shot observer: "..tostring(a))
         elseif kind=="Tracer"and T.Settings.Enabled then show(a,b)
-        elseif kind=="Shot"and T.OnShot then T.OnShot(a)end
+        elseif kind=="Shot"and T.OnShot then
+            local ok,err=xpcall(function()T.OnShot(a)end,debug.traceback)
+            if not ok and T.LastShotError~=tostring(err)then
+                T.LastShotError=tostring(err)
+                Log("Local shot callback failed: "..T.LastShotError)
+            end
+        end
     end)
     local function stop()
         if active and state then pcall(state.Execute,state,string.format("local b=getgenv().MomentumBulletTracerBridge if b and b.Token==%q then b.Stop()end",token))end
@@ -8419,12 +8717,12 @@ local function AttachShotAimAssist(Context)
     outline.Transparency=.15
     outline.Parent=circle
     local circleConnection
-    local function focalLength(camera)
+    local function focalLength(camera,referenceFOV)
         if not camera or camera.ViewportSize.Y<=0 then return nil end
-        return camera.ViewportSize.Y/(2*math.tan(math.rad(camera.FieldOfView)/2))
+        return camera.ViewportSize.Y/(2*math.tan(math.rad(referenceFOV or camera.FieldOfView)/2))
     end
     local function updateCircle()
-        local focal=focalLength(workspace.CurrentCamera)
+        local focal=focalLength(workspace.CurrentCamera,90)
         circle.Visible=A.Alive and A.Settings.ShowFOV and focal~=nil
         if not circle.Visible then return end
         local diameter=2*focal*math.tan(math.rad(A.Settings.FOV))
@@ -8484,6 +8782,10 @@ local function AttachShotAimAssist(Context)
     end
     local function shot(pose)
         if not A.Alive or not A.Settings.Enabled or typeof(pose)~="CFrame"or Context.Window.IsOpen or UIS:GetFocusedTextBox()then return end
+        if not A.ObservedShot then
+            A.ObservedShot=true
+            Log("Aimbot received local shot")
+        end
         local localTeam=provider:LocalTeam()
         local bestPoint,bestDot=nil,math.cos(math.rad(A.Settings.FOV))
         for _,target in pairs(provider:Read())do
@@ -8508,16 +8810,36 @@ local function AttachShotAimAssist(Context)
     local section=Context.Page:Section({Name="Aimbot",Side=1})
     section:Toggle({Name="Enabled",Flag="ShotAimAssist_Enabled",Default=false,Callback=function(value)
         A.Settings.Enabled=value==true
-        if A.Settings.Enabled and not hasMouse then report("Mouse aim requires mousemoverel")end
+        A.ObservedShot=false
+        if A.Settings.Enabled then
+            if not hasMouse then report("Mouse aim requires mousemoverel")
+            else Log("Aimbot enabled; waiting for local shot observer")end
+        end
         source:SetShotListener(A.Settings.Enabled and hasMouse and shot or nil)
     end})
-    section:Dropdown({Name="Target parts",Flag="ShotAimAssist_TargetParts",Items=parts,Multi=true,Default={"Body"},
+    local targetDropdown=section:Dropdown({Name="Target parts",Flag="ShotAimAssist_TargetParts",Items=parts,Multi=true,Default={"Body"},
         Callback=function(value)
             if type(value)~="table"then return end
             table.clear(selectedParts)
             for _,group in ipairs(value)do selectedParts[group]=true end
         end})
-    section:Slider({Name="Strength",Flag="ShotAimAssist_Strength",Default=12,Min=1,Max=50,Decimals=1,Suffix="%",Callback=function(value)A.Settings.Strength=value end})
+    -- The library's multi-select setter accumulates old checkmarks on config loads.
+    local setTargetParts=targetDropdown.Set
+    function targetDropdown:Set(value)
+        if type(value)~="table"then return end
+        local valid={}
+        for _,group in ipairs(value)do
+            if table.find(parts,group)and not table.find(valid,group)then valid[#valid+1]=group end
+        end
+        for _,option in pairs(self.Options)do
+            option.IsSelected=false
+            option:ToggleState("Inactive")
+        end
+        return setTargetParts(self,valid)
+    end
+    section:Slider({Name="Strength",Flag="ShotAimAssist_Strength",Default=12,Min=1,Max=50,Decimals=1,Suffix="%",Callback=function(value)
+        if type(value)=="number"then A.Settings.Strength=math.clamp(value,1,50)end
+    end})
     section:Slider({Name="Field of view",Flag="ShotAimAssist_FOV",Default=3,Min=.5,Max=8,Decimals=.5,Suffix="°",Callback=function(value)A.Settings.FOV=value;updateCircle()end})
     section:Toggle({Name="Show FOV",Flag="ShotAimAssist_ShowFOV",Default=false,Callback=function(value)
         A.Settings.ShowFOV=value==true
@@ -8837,6 +9159,24 @@ App.TriggerPractice = Attach("Triggerbot", function() return AttachTriggerPracti
 App.Chams = Attach("Chams", function() return SkipGate("Chams", AttachChams)(context(Pages.Chams)) end)
 App.Character = Attach("Character", function() return SkipGate("Character", AttachCharacter)(context(Pages.Player)) end)
 App.Camera = Attach("Camera", function() return SkipGate("Camera", AttachCamera)({Library = Library, Window = Window, Page = Pages.Visuals, ChamsPage = Pages.Chams}) end)
+App.CustomCharacter = Attach("Custom Character", function()
+    local adapter=App.Camera and App.Camera.Adapter
+    local presets={
+        ["Triple T"]={Name="Triple T",Bundle=273752406577044,Outfit=4654413537634547},
+        ["Kowalski"]={Name="Kowalski",Bundle=41730920958453,Outfit=341772907853530},
+        ["Skeleton"]={Name="Skeleton",Bundle=15021396217542,Outfit=1099083012667746},
+        ["Bucktooth"]={Name="Bucktooth",Bundle=31151830034539,Outfit=4180622296139728},
+    }
+    local section=Pages.Player:Section({Name="Custom Character",Side=2})
+    return section:Dropdown({Name="Character",Flag="CustomCharacter_Preset",Items={"Default","Triple T","Kowalski","Skeleton","Bucktooth"},Default="Default",
+        Callback=function(value)
+            if not adapter or type(adapter.SetCustomCharacter)~="function"then
+                if value~="Default"then Log("Custom character requires the Kontra visual stage")end
+                return
+            end
+            adapter:SetCustomCharacter(presets[value])
+        end})
+end)
 App.Grenades = Attach("Grenades", function() return AttachGrenades(context(Pages.Visuals)) end)
 App.BulletTracers = Attach("Bullet tracers", function() return AttachBulletTracers(context(Pages.Visuals)) end)
 App.ShotAimAssist = Attach("Aimbot", function() return AttachShotAimAssist({Library = Library, Window = Window, Page = Pages.Combat, BulletTracers = App.BulletTracers}) end)
@@ -8908,7 +9248,10 @@ App.GameAdapter = Scene and "Kontra" or "Standard"
 Stage = "configuration settings"
 Window:Init()
 if Library.FinishLoading then
-    Library.FinishLoading()
+    local configOK, configError = pcall(Library.FinishLoading)
+    if not configOK then
+        Log("Autoload initialization failed: " .. tostring(configError))
+    end
 else
     Library.HoldAutoload = false
 end
