@@ -69,6 +69,19 @@ local function copyToClipboard(value)
     return ok and result ~= false
 end
 
+local function readClipboard()
+    local read = getclipboard or get_clipboard or readclipboard
+    if type(read) ~= "function" and type(getgenv) == "function" then
+        local ok, environment = pcall(getgenv)
+        if ok and type(environment) == "table" then
+            read = environment.getclipboard or environment.get_clipboard or environment.readclipboard
+        end
+    end
+    if type(read) ~= "function" then return nil end
+    local ok, value = pcall(read)
+    return ok and type(value) == "string" and value or nil
+end
+
 local function new(class, parent, props)
     local instance = Instance.new(class)
     for key, value in pairs(props or {}) do instance[key] = value end
@@ -947,10 +960,11 @@ slider(targeting, "legitVisibility", "Min. Visibility Time", 102, 0, 500, 0, tru
     return tostring(value) .. "ms"
 end, 10)
 
-local legitStrengthPanel = combatCard("Legitbot", "Legitbot", "activity", 320, 181, 96)
+local legitStrengthPanel = combatCard("Legitbot", "Legitbot", "activity", 320, 181, 119)
 local function percentage(value) return tostring(value) .. "%" end
 slider(legitStrengthPanel, "legitStrength", "Strength", 31, 1, 50, 12, true, percentage, 1)
 toggle(legitStrengthPanel, "legitTeamCheck", "Team check", 62, true, true)
+local legitStatus = text(legitStrengthPanel, "Waiting for fire input", 13, 89, 280, 20, 10, theme.muted)
 
 do
     local general = combatCard("Aimbot", "General", "activity", 0, 38, 174)
@@ -8033,7 +8047,7 @@ local legacy=env.MomentumBulletTracerBridge
 if legacy and legacy.Alive then signal:Fire(token,"Status","Stop old tracer observer first");return end
 local old=env.MomentumVisualTracerBridge
 if old and old.Stop then old.Stop()end
-local controller
+local controller,shotCamera
 local function currentWeapon()
     if not controller then return nil end
     local ok,weapon=pcall(controller.GetCurrentWeapon)
@@ -8045,8 +8059,11 @@ local function localMuzzle(part)
     local model=weapon and weapon.Viewmodel
     if typeof(model)=="Instance"and part:IsDescendantOf(model)then return true end
     local camera=workspace.CurrentCamera
-    local viewmodel=camera and camera:FindFirstChild("Viewmodel")
-    return viewmodel~=nil and part:IsDescendantOf(viewmodel)
+    if not camera then return false end
+    local node=part
+    while node and node.Parent~=camera do node=node.Parent end
+    return node~=nil and node:IsA("Model")and node.Name=="Viewmodel"
+        and (node:GetPivot().Position-camera.CFrame.Position).Magnitude<=10
 end
 local function position(part)
     if typeof(part)~="Instance"then return nil end
@@ -8099,6 +8116,16 @@ local function onMuzzle(part)
     if origin then
         local shot=group()
         shot.Origin=origin
+        if not shot.Fired then
+            shot.Fired=true
+            local pose
+            if shotCamera then
+                local ok,native=pcall(shotCamera.GetRigidCFrame)
+                if ok and typeof(native)=="CFrame"then pose=native end
+            end
+            if not pose and workspace.CurrentCamera then pose=workspace.CurrentCamera.CFrame end
+            if pose then pcall(signal.Fire,signal,token,"Shot",pose)end
+        end
     end
 end
 local function onTracer(data)
@@ -8124,6 +8151,9 @@ local ok,err=pcall(function()
         if type(object)=="table"and type(rawget(object,"GetCurrentWeapon"))=="function"then
             local found,source=pcall(debug.info,object.GetCurrentWeapon,"s")
             if found and type(source)=="string"and source:find("GameClient.WeaponController",1,true)then controller=object end
+        elseif type(object)=="table"and type(rawget(object,"GetRigidCFrame"))=="function"and type(rawget(object,"GetAngles"))=="function"then
+            local found,source=pcall(debug.info,object.GetRigidCFrame,"s")
+            if found and type(source)=="string"and source:find("GameClient.CameraController",1,true)then shotCamera=object end
         elseif type(object)=="function"then
             local found,source,name=pcall(debug.info,object,"sn")
             if found and callbacks[name]and type(source)=="string"and source:find("GameClient.ParticleHandler",1,true)then targets[name]=object end
@@ -8274,14 +8304,16 @@ signal:Fire(token,"Status",ok and "PredictHit observer attached"or tostring(err)
                     if not ok then status = tostring(err) end
                 end
             end
-            return {Sync = sync, Destroy = function()
+            return {Sync = sync, Status = function() return status end, Destroy = function()
                 stop()
                 connection:Disconnect()
                 signal:Destroy()
             end}
         end
+        local shotListener
         local tracers = observer(tracerBridge, "MomentumVisualTracerBridge", function(kind, origin, finish)
-            if kind == "Tracer" then showTracer(origin, finish) end
+            if kind == "Tracer" then showTracer(origin, finish)
+            elseif kind == "Shot" and shotListener then shotListener(origin) end
         end)
         local markers = observer(markerBridge, "MomentumVisualHitBridge", function(kind, data)
             if kind == "Hit" and type(data) == "table" and data.DamageType == "Bullet" then
@@ -8414,7 +8446,7 @@ signal:Fire(token,"Status",ok and "PredictHit observer attached"or tostring(err)
             syncElapsed = syncElapsed + delta
             if syncElapsed >= 0.2 then
                 syncElapsed = 0
-                tracers.Sync(supportedGame and state.tracerEnabled)
+                tracers.Sync(supportedGame and (state.tracerEnabled or (shotListener ~= nil and state.legitEnable)))
                 if state.tracerStyle == "Lightning" then
                     requestAsset("lightning-tracer.png")
                 end
@@ -8464,8 +8496,14 @@ signal:Fire(token,"Status",ok and "PredictHit observer attached"or tostring(err)
         requestAsset("hitmarker.png")
         requestAsset("hitsound.mp3")
 
-        return {Destroy = function()
+        return {
+            SetShotListener = function(listener)
+                shotListener = listener
+            end,
+            ShotSourceReady = function() return alive and tracers.Status() == "Native tracer observer attached" end,
+            Destroy = function()
             alive = false
+            shotListener = nil
             tracers.Destroy()
             markers.Destroy()
             stopNative()
@@ -10407,6 +10445,8 @@ end)()
 
     return {
         Supported = supportedGame,
+        SetShotListener = visualFeedback.SetShotListener,
+        ShotSourceReady = visualFeedback.ShotSourceReady,
         ReadTargets = function() return scene:Scan() end,
         PartVisible = function(model, part)
             local modifier = part.LocalTransparencyModifier
@@ -10783,6 +10823,7 @@ local combatMouse = (function()
         if dx == 0 and dy == 0 then return true end
         table.insert(pending, {
             X = dx, Y = dy, Started = os.clock(), Progress = 0,
+            Duration = owner == "Aim" and 0.028 or duration,
             Owner = owner, Callback = callback,
         })
         return true
@@ -10822,21 +10863,25 @@ local combatMouse = (function()
             return
         end
         local aimKey = combatSetting("legitAimKey")
-        local aimKeyHeld = aimKey == "Key: None"
-            or (aimKey == "Mouse Button 1" and Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton1))
+        -- Mouse button 1 authorizes an individual shot pulse; finish that pulse after a quick release.
+        local aimKeyHeld = aimKey == "Key: None" or aimKey == "Mouse Button 1"
             or (aimKey == "Mouse Button 2" and Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton2))
             or (aimKey == "Left Alt" and Input:IsKeyDown(Enum.KeyCode.LeftAlt))
         local aimInputPaused = combatSetting("legitDisable") == "Input paused"
             and Input.MouseBehavior ~= Enum.MouseBehavior.LockCenter
         local assistEnabled = combatSetting("assistEnable")
-        if assistEnabled or not combatSetting("legitEnable") or not aimKeyHeld or aimInputPaused then cancel("Aim") end
+        if not combatSetting("legitEnable") or not aimKeyHeld or aimInputPaused then cancel("Aim") end
         if not combatSetting("rcsEnable") then cancel("Recoil") end
 
-        -- Continuous aim contributes its latest frame correction directly, avoiding an accumulating queue.
-        -- Legitbot and Aimbot are mutually exclusive, but both share the same RCS dispatch.
-        local aimOwner = assistEnabled and "Assist" or "Aim"
+        -- A shot pulse gets its short smoothing window; otherwise Aimbot can provide continuous correction.
+        local legitPulse = false
+        for _, movement in ipairs(pending) do
+            if movement.Owner == "Aim" then legitPulse = true; break end
+        end
+        local useAssist = assistEnabled and not legitPulse
+        local aimOwner = useAssist and "Assist" or "Aim"
         local assistMoved = false
-        if assistEnabled and ready and assistProvider then
+        if useAssist and ready and assistProvider then
             local ok, dx, dy = pcall(assistProvider, deltaTime)
             if ok and valid(dx, dy) then
                 local state = owners.Assist
@@ -10847,7 +10892,7 @@ local combatMouse = (function()
             end
         else
             cancel("Assist")
-            if assistProvider then pcall(assistProvider, 0) end
+            if not assistEnabled and assistProvider then pcall(assistProvider, 0) end
         end
         if #pending == 0 and not assistMoved then return end
 
@@ -10855,7 +10900,7 @@ local combatMouse = (function()
         local completed = {}
         for index = #pending, 1, -1 do
             local movement = pending[index]
-            local progress = math.clamp((now - movement.Started) / duration, 0, 1)
+            local progress = math.clamp((now - movement.Started) / movement.Duration, 0, 1)
             local eased = progress * progress * (3 - 2 * progress)
             local delta = eased - movement.Progress
             local state = owners[movement.Owner]
@@ -10909,6 +10954,7 @@ local aimController = (function()
     local shots, moves = 0, 0
     local previousPart
     local lastShot = -math.huge
+    local lastObservedShot, lastNativeShot = -math.huge, -math.huge
     local localShotEvent, localShotConnection
     local visibilitySince = {}
     local lastProfile
@@ -10946,7 +10992,7 @@ local aimController = (function()
         if not visualControllers.Supported then return false, "Unsupported experience" end
         if not hasMouse then return false, "Executor mousemove unavailable" end
         if not combatSetting("legitEnable") then return false, "Legitbot disabled" end
-        if combatSetting("assistEnable") then return false, "Aimbot enabled" end
+
         if menuOpen then return false, "Menu was open" end
         if not focused then return false, "Window not focused" end
         if Input:GetFocusedTextBox() then return false, "Text box focused" end
@@ -11134,18 +11180,41 @@ local aimController = (function()
         lastResult = string.format("Aim queued: %.3f, %.3f", rawX, rawY)
     end
 
-    local function observeShot(pose)
+    local function observeShot(pose, origin)
+        if not alive or not combatSetting("legitEnable") then return end
+        local now = os.clock()
+        if origin == "Native" or origin == "Game" then lastNativeShot = now end
+        if now - lastObservedShot < 0.030 then return end
+        lastObservedShot = now
         local ok, err = pcall(shot, pose)
         if not ok then
             lastResult = "Aim error: " .. tostring(err)
             resetCorrection()
         end
     end
+
+    local function fallbackShot(origin)
+        if not alive or not combatSetting("legitEnable") then return end
+        local observedAt = os.clock()
+        if origin == "Ammo" and observedAt - lastNativeShot < 0.080 then return end
+        local profile = profileIndexes.Combat or 1
+        if origin == "Click" and not localShotEvent and not visualControllers.ShotSourceReady() then
+            observeShot(nil, origin)
+            return
+        end
+        task.delay(origin == "Ammo" and 0.020 or 0.035, function()
+            if not alive or profile ~= (profileIndexes.Combat or 1) then return end
+            if lastNativeShot >= observedAt - 0.025 or lastObservedShot >= observedAt - 0.025 then return end
+            observeShot(nil, origin)
+        end)
+    end
+
+    visualControllers.SetShotListener(function(pose) observeShot(pose, "Native") end)
     local function bindShotEvent(object)
         if object.Name ~= "MomentumLocalShot" or not object:IsA("BindableEvent") then return end
         if localShotConnection then localShotConnection:Disconnect() end
         localShotEvent = object
-        localShotConnection = connect(object.Event, observeShot)
+        localShotConnection = connect(object.Event, function(pose) observeShot(pose, "Game") end)
     end
 
     local initialEvent = ReplicatedStorage:FindFirstChild("MomentumLocalShot")
@@ -11158,8 +11227,8 @@ local aimController = (function()
         end
     end)
     connect(Input.InputBegan, function(input)
-        if not localShotEvent and input.UserInputType == Enum.UserInputType.MouseButton1 then
-            observeShot(nil)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 and active(true) then
+            fallbackShot("Click")
         end
     end)
     connect(Input.WindowFocusReleased, function()
@@ -11180,6 +11249,7 @@ local aimController = (function()
         end
         if elapsed < 0.05 then return end
         elapsed = 0
+        legitStatus.Text = lastResult
         local camera = workspace.CurrentCamera
         if active(false, true) and camera then
             if combatSetting("legitVisibility") > 0 then
@@ -11195,8 +11265,12 @@ local aimController = (function()
         Candidates = candidateParts,
         ValidPart = validPart,
         Project = projectCorrection,
+        ObserveAmmo = function()
+            if active(true) then fallbackShot("Ammo") end
+        end,
         Destroy = function()
             alive = false
+            visualControllers.SetShotListener(nil)
             if localShotConnection then localShotConnection:Disconnect() end
             table.clear(visibilitySince)
             resetCorrection()
@@ -11912,13 +11986,15 @@ sample()
             detectionSource = source or "HUD weapon"
             if reason == "reload" or reason == "baseline" or reason == "large change" then reset() end
         end
-        if count <= 0 or not useAmmoHud() or not enabled() then return end
+        if count <= 0 then return end
 
         -- An ammo decrement must coincide with the user's own firing input.
         local now = os.clock()
         local firing = Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
             or now - lastFireInput <= 0.30
         if not firing then return end
+        aimController.ObserveAmmo()
+        if not useAmmoHud() or not enabled() then return end
 
         -- If the click fallback handled the first round before HUD became ready,
         -- omit that one round rather than applying the same impulse twice.
@@ -12146,26 +12222,56 @@ local memorySlots = {}
 local function configPath(slot)
     return "momentum_config_" .. slot:match("%d+") .. ".json"
 end
-local function snapshot()
-    local entries = {}
+local function validConfigSetting(pageName, profileIndex, key, value)
+    if type(pageName) ~= "string" or type(key) ~= "string" or type(profileIndex) ~= "number"
+        or profileIndex % 1 ~= 0 or profileIndex < 1 then return false end
+    local record = settingsByKey[key]
+    local profileLimit = pageName == "Combat" and #combatCategories
+        or pageName == "Skins" and #skinCategories
+        or (pageName == "Misc" or pageName == "World") and 1 or 4
+    if not record or record.page ~= pageName or key == "miscConfigSlot" or key == "legitConfig"
+        or profileIndex > profileLimit or (record.profile and record.profile ~= profileIndex)
+        or type(value) ~= type(record.default) then return false end
+    if not record.validate then return true end
+    local ok, valid = pcall(record.validate, value, profileIndex)
+    return ok and valid == true
+end
+
+local function snapshot(compact)
+    local entries, grouped = {}, {}
     for pageName, pageProfiles in pairs(savedProfiles) do
         for profileIndex, values in pairs(pageProfiles) do
             for key, value in pairs(values) do
-                if key ~= "miscConfigSlot" and key ~= "legitConfig" then
-                    table.insert(entries, {page = pageName, profile = profileIndex, key = key, value = value})
+                if validConfigSetting(pageName, profileIndex, key, value) then
+                    if compact then
+                        local record = settingsByKey[key]
+                        local inheritsGeneral = pageName == "Combat" and profileIndex > 1 and not record.profile
+                            and key ~= "legitOverride" and key ~= "rcsEditWeapon"
+                        local inherited = (pageProfiles[1] or {})[key]
+                        if inherited == nil then inherited = record.default end
+                        if not inheritsGeneral or value ~= inherited then
+                            grouped[pageName] = grouped[pageName] or {}
+                            local group = grouped[pageName]
+                            local index = tostring(profileIndex)
+                            group[index] = group[index] or {}
+                            group[index][key] = value
+                        end
+                    else
+                        table.insert(entries, {page = pageName, profile = profileIndex, key = key, value = value})
+                    end
                 end
             end
         end
     end
-    return {
-        version = 1, menuKey = menuKey.Name,
-        accent = accentIndex, settings = entries,
-    }
+    if compact then
+        return {version = 2, menuKey = menuKey.Name, accent = accentIndex, profiles = grouped}
+    end
+    return {version = 1, menuKey = menuKey.Name, accent = accentIndex, settings = entries}
 end
 
 local function saveConfig()
     local slot = state.miscConfigSlot
-    local ok, encoded = pcall(function() return Http:JSONEncode(snapshot()) end)
+    local ok, encoded = pcall(function() return Http:JSONEncode(snapshot(false)) end)
     if not ok then
         configMessage.Text = "Could not encode config."
         return
@@ -12179,53 +12285,67 @@ local function saveConfig()
     end
 end
 
-local function applyConfig(encoded, successMessage, shared)
+local function applyConfig(encoded, successMessage)
     local slot = state.miscConfigSlot
     local ok, config = pcall(function() return Http:JSONDecode(encoded) end)
-    if not ok or type(config) ~= "table" or config.version ~= 1 or type(config.settings) ~= "table" then
-        configMessage.Text = "Invalid config."
+    if not ok or type(config) ~= "table" or (config.version ~= 1 and config.version ~= 2) then
+        configMessage.Text = "Invalid config format."
         return false
-    end
-    if shared then
-        for index in pairs(config.settings) do
-            if type(index) ~= "number" or index % 1 ~= 0 or index < 1 or index > #config.settings then
-                configMessage.Text = "Invalid shared config."
-                return false
-            end
-        end
     end
 
     local restored = {}
-    for _, entry in ipairs(config.settings) do
-        if type(entry) == "table" and type(entry.key) == "string" then
-            -- Earlier versions stored a type-color override and bounce point settings.
-            if entry.page == "Visuals" and (entry.key == "grenade_GrenadeColor"
-                or entry.key == "grenade_BouncePoints" or entry.key == "grenade_DotColor") then continue end
-            if entry.page == "World" and (entry.key == "lightingPreset" or entry.key == "worldBrightness"
-                or entry.key == "worldPreview" or entry.key == "worldModuleA" or entry.key == "worldModuleB"
-                or entry.key == "worldMode") then continue end
-            local record = settingsByKey[entry.key]
-            local limit = entry.page == "Combat" and #combatCategories
-                or entry.page == "Skins" and #skinCategories
-                or (entry.page == "Misc" or entry.page == "World") and 1 or 4
-            if record and record.page == entry.page and entry.key ~= "miscConfigSlot"
-                and entry.key ~= "legitConfig" and type(entry.profile) == "number"
-                and entry.profile % 1 == 0 and entry.profile >= 1 and entry.profile <= limit
-                and (not record.profile or record.profile == entry.profile)
-                and type(entry.value) == type(record.default)
-                and (not record.validate or record.validate(entry.value, entry.profile)) then
-                restored[entry.page] = restored[entry.page] or {}
-                local pageProfiles = restored[entry.page]
-                pageProfiles[entry.profile] = pageProfiles[entry.profile] or {}
-                pageProfiles[entry.profile][entry.key] = entry.value
-            elseif shared then
-                configMessage.Text = "Invalid shared config setting."
+    local accepted, ignored = 0, 0
+    local function profileNumber(value)
+        if type(value) ~= "number" and type(value) ~= "string" then return nil end
+        return tonumber(value)
+    end
+    local function importSetting(pageName, profileIndex, key, value)
+        if not validConfigSetting(pageName, profileIndex, key, value) then
+            ignored = ignored + 1
+            return
+        end
+        restored[pageName] = restored[pageName] or {}
+        local pageProfiles = restored[pageName]
+        pageProfiles[profileIndex] = pageProfiles[profileIndex] or {}
+        pageProfiles[profileIndex][key] = value
+        accepted = accepted + 1
+    end
+
+    if config.version == 1 then
+        if type(config.settings) ~= "table" then configMessage.Text = "Invalid config settings."; return false end
+        local count = 0
+        for index in pairs(config.settings) do
+            if type(index) ~= "number" or index % 1 ~= 0 or index < 1 or index > #config.settings then
+                configMessage.Text = "Invalid config settings."
                 return false
             end
-        elseif shared then
-            configMessage.Text = "Invalid shared config setting."
-            return false
+            count = count + 1
         end
+        if count ~= #config.settings then configMessage.Text = "Incomplete config settings."; return false end
+        for _, entry in ipairs(config.settings) do
+            if type(entry) ~= "table" then configMessage.Text = "Invalid config entry."; return false end
+            importSetting(entry.page, profileNumber(entry.profile), entry.key, entry.value)
+        end
+    else
+        if type(config.profiles) ~= "table" then configMessage.Text = "Invalid config profiles."; return false end
+        for pageName, profiles in pairs(config.profiles) do
+            if type(pageName) ~= "string" or type(profiles) ~= "table" then
+                configMessage.Text = "Invalid config profiles."
+                return false
+            end
+            for index, values in pairs(profiles) do
+                local profileIndex = profileNumber(index)
+                if not profileIndex or type(values) ~= "table" then
+                    configMessage.Text = "Invalid config profile."
+                    return false
+                end
+                for key, value in pairs(values) do importSetting(pageName, profileIndex, key, value) end
+            end
+        end
+    end
+    if accepted == 0 and ignored > 0 then
+        configMessage.Text = "No compatible settings in config."
+        return false
     end
 
     local keyOK, newKey = pcall(function() return Enum.KeyCode[config.menuKey] end)
@@ -12236,16 +12356,25 @@ local function applyConfig(encoded, successMessage, shared)
     waitingForKey = false
     savedProfiles = restored
     state.miscConfigSlot = slot
-    if type(config.accent) == "number" then setAccent(config.accent) end
+    if type(config.accent) == "number" and config.accent % 1 == 0 and palette[config.accent] then setAccent(config.accent) end
+    local refreshErrors = 0
     for _, records in pairs(controlsByPage) do
         for _, record in ipairs(records) do
-            if record.refresh then record.refresh() end
+            if record.refresh then
+                local refreshed = pcall(record.refresh)
+                if not refreshed then refreshErrors = refreshErrors + 1 end
+            end
         end
     end
-    configMessage.Text = successMessage
+    if refreshErrors > 0 then
+        configMessage.Text = string.format("Loaded with %d control errors.", refreshErrors)
+    elseif ignored > 0 then
+        configMessage.Text = string.format("%s (%d settings skipped)", successMessage, ignored)
+    else
+        configMessage.Text = successMessage
+    end
     return true
 end
-
 local function loadConfig()
     local slot = state.miscConfigSlot
     local encoded = memorySlots[slot]
@@ -12257,13 +12386,15 @@ local function loadConfig()
         configMessage.Text = "This slot is empty."
         return
     end
-    applyConfig(encoded, "Loaded " .. slot, false)
+    local ok = pcall(applyConfig, encoded, "Loaded " .. slot)
+    if not ok then configMessage.Text = "Could not load config." end
 end
 
-local function configButton(label, y, callback)
-    local object = button(configs, 13, y, 280, 25, theme.control)
+local function configButton(label, y, callback, x, width)
+    width = width or 280
+    local object = button(configs, x or 13, y, width, 25, theme.control)
     stroke(object)
-    local caption = text(object, label, 0, 0, 280, 25, 11, theme.text, true)
+    local caption = text(object, label, 0, 0, width, 25, 11, theme.text, true)
     caption.TextXAlignment = Enum.TextXAlignment.Center
     connect(object.Activated, callback)
     connect(object.MouseEnter, function() animate(object, {BackgroundColor3 = activeColor}) end)
@@ -12344,7 +12475,7 @@ do
     new("UIPadding", shareInput, {PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8)})
 
     configButton("Copy config", 132, function()
-        local ok, encoded = pcall(function() return Http:JSONEncode(snapshot()) end)
+        local ok, encoded = pcall(function() return Http:JSONEncode(snapshot(true)) end)
         if not ok then
             configMessage.Text = "Could not encode config."
             return
@@ -12360,28 +12491,50 @@ do
             shareInput.Text = code
             configMessage.Text = "Clipboard unavailable. Copy from input."
         end
-    end)
+    end, 13, 136)
 
-    connect(shareInput.FocusLost, function(enterPressed)
-        if not enterPressed or unloading then return end
-        local code = shareInput.Text
-        if #code > maxCodeLength then
+    local importing = false
+    local function importShared(code)
+        if importing or unloading then return false end
+        if type(code) ~= "string" or #code > maxCodeLength then
             configMessage.Text = "Shared config is too large."
-            return
+            return false
         end
-        code = code:match("^%s*(.-)%s*$")
+        code = code:match("^%s*(.-)%s*$"):gsub("^`+", ""):gsub("`+$", "")
+        code = code:gsub("%s+", "")
         if code:sub(1, #prefix) ~= prefix then
             configMessage.Text = "Expected a MOMENTUM: config code."
-            return
+            return false
         end
         local decoded = decodeBase64(code:sub(#prefix + 1))
         if not decoded then
-            configMessage.Text = "Invalid shared config code."
+            configMessage.Text = "Invalid or incomplete config code."
+            return false
+        end
+        importing = true
+        local ok, loaded = pcall(applyConfig, decoded, "Shared config loaded!")
+        importing = false
+        if not ok then configMessage.Text = "Could not load config."; return false end
+        if loaded then shareInput.Text = "" end
+        return loaded == true
+    end
+
+    configButton("Paste / load", 132, function()
+        if shareInput.Text:match("%S") then
+            importShared(shareInput.Text)
             return
         end
-        if applyConfig(decoded, "Shared config loaded!", true) then
-            shareInput.Text = ""
+        local code = readClipboard()
+        if code and code:match("%S") then
+            importShared(code)
+        else
+            configMessage.Text = "Paste a code, then press Enter."
+            shareInput:CaptureFocus()
         end
+    end, 157, 136)
+
+    connect(shareInput.FocusLost, function(enterPressed)
+        if enterPressed and shareInput.Text:match("%S") then importShared(shareInput.Text) end
     end)
 end
 
