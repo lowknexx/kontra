@@ -56,6 +56,19 @@ local function connect(signal, callback)
     return connection
 end
 
+local function copyToClipboard(value)
+    local copy = setclipboard or toclipboard or set_clipboard
+    if type(copy) ~= "function" and type(getgenv) == "function" then
+        local ok, environment = pcall(getgenv)
+        if ok and type(environment) == "table" then
+            copy = environment.setclipboard or environment.toclipboard or environment.set_clipboard
+        end
+    end
+    if type(copy) ~= "function" then return false end
+    local ok, result = pcall(copy, value)
+    return ok and result ~= false
+end
+
 local function new(class, parent, props)
     local instance = Instance.new(class)
     for key, value in pairs(props or {}) do instance[key] = value end
@@ -457,18 +470,7 @@ do
     connect(invite.MouseLeave, function() invite.TextColor3 = theme.text end)
     connect(invite.Activated, function()
         if unloading or not menuOpen then return end
-        local copy = setclipboard or toclipboard or set_clipboard
-        if type(copy) ~= "function" and type(getgenv) == "function" then
-            local ok, environment = pcall(getgenv)
-            if ok and type(environment) == "table" then
-                copy = environment.setclipboard or environment.toclipboard or environment.set_clipboard
-            end
-        end
-        local copied = false
-        if type(copy) == "function" then
-            local ok, result = pcall(copy, inviteUrl)
-            copied = ok and result ~= false
-        end
+        local copied = copyToClipboard(inviteUrl)
         feedbackVersion = feedbackVersion + 1
         local version = feedbackVersion
         invite.Text = copied and "Invite copied!" or "Clipboard unavailable"
@@ -9979,9 +9981,9 @@ end)()
 -- Developer-authorized trigger test using the shared rendered scene. Synthetic input is released whenever the module stops.
 local settings = page("Misc")
 
-local configs = card(settings, "Configs", "settings", 0, 306, 38, 158, true)
+local configs = card(settings, "Configs", "settings", 0, 306, 38, 213, true)
 dropdown(configs, "miscConfigSlot", "Slot", 30, {"Slot 1", "Slot 2", "Slot 3", "Slot 4", "Slot 5"}, "Slot 1", true)
-local configMessage = text(configs, "", 13, 133, 280, 20, 10, theme.muted)
+local configMessage = text(configs, "", 13, 188, 280, 20, 10, theme.muted)
 
 local personalization = card(settings, "Personalization", "palette", 320, 306, 38, 107, true)
 local menuKey = Enum.KeyCode.Insert
@@ -10029,18 +10031,18 @@ connect(accentSwatch.Activated, function()
     setAccent(accentIndex % #palette + 1)
 end)
 
-local windows = card(settings, "Window", "monitor", 0, 306, 206, 142, true)
+local windows = card(settings, "Window", "monitor", 0, 306, 259, 86, true)
 toggle(windows, "hints", "Show tooltips", 31, true, true)
-local center = button(windows, 13, 61, 280, 29)
+local center = button(windows, 13, 53, 136, 25)
 stroke(center)
-local centerLabel = text(center, "Center window", 0, 0, 280, 29, 11, theme.text, true)
+local centerLabel = text(center, "Center window", 0, 0, 136, 25, 11, theme.text, true)
 centerLabel.TextXAlignment = Enum.TextXAlignment.Center
 connect(center.Activated, function()
     targetPosition = UDim2.fromScale(0.5, 0.5)
 end)
-local unloadButton = button(windows, 13, 96, 280, 29)
+local unloadButton = button(windows, 157, 53, 136, 25)
 stroke(unloadButton)
-local unloadLabel = text(unloadButton, "Unload", 0, 0, 280, 29, 11, theme.text, true)
+local unloadLabel = text(unloadButton, "Unload", 0, 0, 136, 25, 11, theme.text, true)
 unloadLabel.TextXAlignment = Enum.TextXAlignment.Center
 connect(unloadButton.MouseEnter, function() animate(unloadButton, {BackgroundColor3 = activeColor}) end)
 connect(unloadButton.MouseLeave, function() animate(unloadButton, {BackgroundColor3 = theme.control}) end)
@@ -10114,21 +10116,20 @@ local function saveConfig()
     end
 end
 
-local function loadConfig()
+local function applyConfig(encoded, successMessage, shared)
     local slot = state.miscConfigSlot
-    local encoded = memorySlots[slot]
-    if not encoded and type(readfile) == "function" then
-        local ok, data = pcall(readfile, configPath(slot))
-        if ok and type(data) == "string" then encoded = data end
-    end
-    if not encoded then
-        configMessage.Text = "This slot is empty."
-        return
-    end
     local ok, config = pcall(function() return Http:JSONDecode(encoded) end)
     if not ok or type(config) ~= "table" or config.version ~= 1 or type(config.settings) ~= "table" then
         configMessage.Text = "Invalid config."
-        return
+        return false
+    end
+    if shared then
+        for index in pairs(config.settings) do
+            if type(index) ~= "number" or index % 1 ~= 0 or index < 1 or index > #config.settings then
+                configMessage.Text = "Invalid shared config."
+                return false
+            end
+        end
     end
 
     local restored = {}
@@ -10148,7 +10149,13 @@ local function loadConfig()
                 local pageProfiles = restored[entry.page]
                 pageProfiles[entry.profile] = pageProfiles[entry.profile] or {}
                 pageProfiles[entry.profile][entry.key] = entry.value
+            elseif shared then
+                configMessage.Text = "Invalid shared config setting."
+                return false
             end
+        elseif shared then
+            configMessage.Text = "Invalid shared config setting."
+            return false
         end
     end
 
@@ -10166,7 +10173,22 @@ local function loadConfig()
             if record.refresh then record.refresh() end
         end
     end
-    configMessage.Text = "Loaded " .. slot
+    configMessage.Text = successMessage
+    return true
+end
+
+local function loadConfig()
+    local slot = state.miscConfigSlot
+    local encoded = memorySlots[slot]
+    if not encoded and type(readfile) == "function" then
+        local ok, data = pcall(readfile, configPath(slot))
+        if ok and type(data) == "string" then encoded = data end
+    end
+    if not encoded then
+        configMessage.Text = "This slot is empty."
+        return
+    end
+    applyConfig(encoded, "Loaded " .. slot, false)
 end
 
 local function configButton(label, y, callback)
@@ -10180,6 +10202,119 @@ local function configButton(label, y, callback)
 end
 configButton("Load", 74, loadConfig)
 configButton("Save", 103, saveConfig)
+
+do
+    local prefix = "MOMENTUM:"
+    local maxCodeLength = 524288
+    local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local decodeValues = {}
+    for index = 1, #alphabet do
+        decodeValues[alphabet:sub(index, index)] = index - 1
+    end
+
+    local function encodeBase64(value)
+        local chunks = {}
+        for index = 1, #value, 3 do
+            local a, b, c = string.byte(value, index, index + 2)
+            local first = math.floor(a / 4)
+            local second = (a % 4) * 16 + math.floor((b or 0) / 16)
+            local third = ((b or 0) % 16) * 4 + math.floor((c or 0) / 64)
+            local fourth = (c or 0) % 64
+            chunks[#chunks + 1] = alphabet:sub(first + 1, first + 1)
+                .. alphabet:sub(second + 1, second + 1)
+                .. (b and alphabet:sub(third + 1, third + 1) or "=")
+                .. (c and alphabet:sub(fourth + 1, fourth + 1) or "=")
+        end
+        return table.concat(chunks)
+    end
+
+    local function decodeBase64(value)
+        if #value == 0 or #value % 4 ~= 0 then return nil end
+        local chunks = {}
+        for index = 1, #value, 4 do
+            local ca, cb, cc, cd = value:sub(index, index), value:sub(index + 1, index + 1),
+                value:sub(index + 2, index + 2), value:sub(index + 3, index + 3)
+            local a, b, c, d = decodeValues[ca], decodeValues[cb], decodeValues[cc], decodeValues[cd]
+            if a == nil or b == nil then return nil end
+            local first = a * 4 + math.floor(b / 16)
+            if cc == "=" then
+                if cd ~= "=" or index + 3 ~= #value or b % 16 ~= 0 then return nil end
+                chunks[#chunks + 1] = string.char(first)
+            elseif c ~= nil then
+                local second = (b % 16) * 16 + math.floor(c / 4)
+                if cd == "=" then
+                    if index + 3 ~= #value or c % 4 ~= 0 then return nil end
+                    chunks[#chunks + 1] = string.char(first, second)
+                elseif d ~= nil then
+                    chunks[#chunks + 1] = string.char(first, second, (c % 4) * 64 + d)
+                else return nil end
+            else return nil end
+        end
+        return table.concat(chunks)
+    end
+
+    local shareInput = new("TextBox", configs, {
+        Name = "SharedConfigInput",
+        Position = UDim2.fromOffset(13, 162),
+        Size = UDim2.fromOffset(280, 25),
+        BackgroundColor3 = theme.control,
+        BorderSizePixel = 0,
+        Text = "",
+        PlaceholderText = "Paste MOMENTUM:... and press Enter",
+        PlaceholderColor3 = theme.muted,
+        TextColor3 = theme.text,
+        TextSize = 11,
+        Font = Enum.Font.GothamMedium,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ClearTextOnFocus = false,
+        MultiLine = false,
+        ClipsDescendants = true,
+    })
+    corner(shareInput, 6)
+    stroke(shareInput)
+    new("UIPadding", shareInput, {PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8)})
+
+    configButton("Copy config", 132, function()
+        local ok, encoded = pcall(function() return Http:JSONEncode(snapshot()) end)
+        if not ok then
+            configMessage.Text = "Could not encode config."
+            return
+        end
+        local code = prefix .. encodeBase64(encoded)
+        if #code > maxCodeLength then
+            configMessage.Text = "Shared config is too large."
+            return
+        end
+        if copyToClipboard(code) then
+            configMessage.Text = "Config copied!"
+        else
+            shareInput.Text = code
+            configMessage.Text = "Clipboard unavailable. Copy from input."
+        end
+    end)
+
+    connect(shareInput.FocusLost, function(enterPressed)
+        if not enterPressed or unloading then return end
+        local code = shareInput.Text
+        if #code > maxCodeLength then
+            configMessage.Text = "Shared config is too large."
+            return
+        end
+        code = code:match("^%s*(.-)%s*$")
+        if code:sub(1, #prefix) ~= prefix then
+            configMessage.Text = "Expected a MOMENTUM: config code."
+            return
+        end
+        local decoded = decodeBase64(code:sub(#prefix + 1))
+        if not decoded then
+            configMessage.Text = "Invalid shared config code."
+            return
+        end
+        if applyConfig(decoded, "Shared config loaded!", true) then
+            shareInput.Text = ""
+        end
+    end)
+end
 
 local world = page("World")
 a = card(world, "Environment", "globe", 0)
