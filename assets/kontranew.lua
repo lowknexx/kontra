@@ -532,7 +532,7 @@ local function chooseSection(index)
             local module = index == 1 and "Legitbot" or "RCS"
             card.Visible = card:GetAttribute("Module") == module
         elseif currentPage == "Visuals" then
-            local module = index == 1 and "ESP" or index == 2 and "Chams" or index == 3 and "Crosshair" or "Feedback"
+            local module = ({"ESP", "Chams", "Crosshair", "Feedback", "Viewmodel", "Grenades"})[index]
             card.Visible = card:GetAttribute("Module") == module
         elseif currentPage == "Misc" then
             card.Visible = true
@@ -555,7 +555,7 @@ local function chooseSection(index)
         pages.Visuals.CanvasPosition = Vector2.zero
     end
 end
-for index = 1, 4 do
+for index = 1, 6 do
     local item = button(sidebar, 7, 12 + (index - 1) * 52, 159, 46, activeColor)
     local mark = frame(item, 0, 0, 2, 46, theme.accent)
     local title = text(item, "", 12, 2, 140, 23, 12, theme.text, true)
@@ -8452,6 +8452,1556 @@ signal:Fire(token,"Status",ok and "PredictHit observer attached"or tostring(err)
         end}
     end)()
 
+    local viewmodelVisuals, grenadeVisuals = (function()
+    -- Viewmodel and grenade renderers ported from the supplied Kontra source.
+    local NewViewmodelRenderer = (function()
+-- Native pose remains untouched. Only active cosmetic groups own properties.
+return function(D,NewOverrides)
+    local blue=Color3.fromRGB(90,175,255)
+    local V={Alive=true,ThirdHidden=false,ThirdOffset=nil,ActiveMask=0,StyleRevision=0,StylePasses=0,Tracked=0,Settings={
+        PositionEnabled=false,OffsetX=0,OffsetY=0,OffsetZ=0,OffsetPitch=0,OffsetYaw=0,OffsetRoll=0,
+        Chams=false,Color=blue,Material="SmoothPlastic",Transparency=0,
+        ArmsEnabled=false,ArmsColor=blue,ArmsMaterial="SmoothPlastic",ArmsTransparency=0,ArmsOverride=false,
+        GlovesEnabled=false,GlovesColor=blue,GlovesMaterial="SmoothPlastic",GlovesTransparency=0,GlovesOverride=false,
+        ClothingEnabled=false,ClothingColor=blue,ClothingMaterial="SmoothPlastic",ClothingTransparency=0,ClothingOverride=false,
+        WeaponEnabled=false,WeaponColor=blue,WeaponMaterial="SmoothPlastic",WeaponTransparency=0,WeaponReflectance=0,
+        WeaponTexture="",WeaponTextureSpeed=.7,WeaponTextureScale=1,GlovesTexture="",GlovesTextureScale=1,
+        KnifeEnabled=false,KnifeColor=blue,KnifeMaterial="SmoothPlastic",KnifeTransparency=0,KnifeReflectance=0,
+        KnifeTexture="",KnifeTextureSpeed=.7,KnifeTextureScale=1,KnifeVariant="",KnifeOutlineWidth=.006,
+        ArmsVariant="",GlovesVariant="",ClothingVariant="",WeaponVariant="",
+        ArmsOutlineWidth=.006,GlovesOutlineWidth=.006,ClothingOutlineWidth=.006,WeaponOutlineWidth=.006,
+        Hidden=false,NoSleeves=false,NoGloves=false}}
+    local groups={"Arms","Gloves","Clothing","Weapon","Knife","Other"}
+    local bits={Arms=1,Gloves=2,Clothing=4,Weapon=8,Knife=16,Other=32}
+    local materials={Plastic=true,SmoothPlastic=true,Neon=true,ForceField=true,Glass=true,Metal=true,Highlight=true,Hitboxsonaiser=true}
+    local limbNames={["Left Arm"]=true,["Right Arm"]=true,LeftUpperArm=true,LeftLowerArm=true,LeftHand=true,
+        RightUpperArm=true,RightLowerArm=true,RightHand=true}
+    local styles,nodes={},{}
+    local owned=NewOverrides()
+    local outlines=D.Outlines
+    local hiddenSequence=NumberSequence.new(1)
+    local model,weapon,added,lastMotor,lastOutput,lastNative
+    local heldGroup="Other"
+    local function heldWeaponGroup(current)
+        if not current then return "Other"end
+        local data=current.Data
+        local kind=type(data)=="table"and data.Type or nil
+        if kind=="Melee"then return "Knife"end
+        if kind=="Grenade"then return "Other"end
+        if kind=="Rifle"or kind=="Pistol"then return "Weapon"end
+        local shared=game:GetService("ReplicatedStorage"):FindFirstChild("Shared")
+        local managers=shared and shared:FindFirstChild("Managers")
+        local catalog=managers and managers:FindFirstChild("WeaponManager")
+        if catalog and type(current.Name)=="string"then
+            for _,name in ipairs({"Knives","Rifles","Pistols","Heavy","SMG","Grenades","Misc"})do
+                local folder=catalog:FindFirstChild(name)
+                if folder and folder:FindFirstChild(current.Name)then
+                    if name=="Knives"then return "Knife"end
+                    if name=="Grenades"or name=="Misc"then return "Other"end
+                    return "Weapon"
+                end
+            end
+        end
+        if type(data)=="table"and(data.Slot==1 or data.Slot==2)then return "Weapon"end
+        return current.CameraFallback and "Weapon" or "Other"
+    end
+    local function isHeldGroup(group)return group=="Weapon"or group=="Knife"or group=="Other"end
+    local trackedMask,lastPaintRevision=0,-1
+    local highlights={}
+    local viewmodelTextures={}
+    local movingTextures={}
+    local textureConnection
+    local textureElapsed=0
+    local function scheduleTextureAnimation()
+        if next(movingTextures) and not textureConnection then
+            textureElapsed=0
+            textureConnection=game:GetService("RunService").Heartbeat:Connect(function(dt)
+                textureElapsed+=dt
+                if textureElapsed<1/30 then return end
+                local delta=math.min(textureElapsed,.1)
+                textureElapsed=0
+
+                for _,row in pairs(movingTextures) do
+                    local scale,speed=row.Scale,row.Speed
+                    row.OffsetU=(row.OffsetU+delta*speed)%scale
+                    row.OffsetV=(row.OffsetV+delta*speed*.37)%scale
+                    for _,texture in ipairs(row.Textures) do
+                        texture.OffsetStudsU=row.OffsetU
+                        texture.OffsetStudsV=row.OffsetV
+                    end
+                end
+            end)
+        elseif not next(movingTextures) and textureConnection then
+            textureConnection:Disconnect()
+            textureConnection=nil
+            textureElapsed=0
+        end
+    end
+    local function updateMoving(part,row)
+        if row.Animated and row.Alpha<1 and #row.Textures>0 and row.Speed>0 then
+            movingTextures[part]=row
+        else
+            movingTextures[part]=nil
+        end
+        scheduleTextureAnimation()
+    end
+    local function removeTextures(part)
+        local row=viewmodelTextures[part]
+        if not row then return end
+        viewmodelTextures[part]=nil
+        movingTextures[part]=nil
+        for _,connection in ipairs(row.Connections) do connection:Disconnect() end
+        for _,texture in ipairs(row.Textures) do texture:Destroy() end
+        scheduleTextureAnimation()
+    end
+    -- Follow original part visibility without allocating texture instances for
+    -- hidden helpers or polling stationary materials every render frame.
+    local function textureTransparency(part)
+        if not part.Parent or not model or not part:IsDescendantOf(model) then return 1 end
+        local transparency=math.clamp(part.Transparency,0,1)
+        local localTransparency=math.clamp(part.LocalTransparencyModifier,0,1)
+        if transparency>=.999 or localTransparency>=.999 then return 1 end
+        return 1-(1-transparency)*(1-localTransparency)
+    end
+    local function ensureTextures(part,row)
+        if #row.Textures>0 or row.Alpha>=1 then return end
+        for _,face in ipairs(Enum.NormalId:GetEnumItems()) do
+            local texture=Instance.new("Texture")
+            texture.Name="MomentumWeaponTexture"
+            texture:SetAttribute("SharkHookWeaponStyle",true)
+            texture.Face=face
+            texture.Texture=row.Asset
+            texture.Color3=row.Color
+            texture.Transparency=row.Alpha
+            texture.StudsPerTileU=row.Scale
+            texture.StudsPerTileV=row.Scale
+            texture.OffsetStudsU=row.OffsetU
+            texture.OffsetStudsV=row.OffsetV
+            texture.Parent=part
+            table.insert(row.Textures,texture)
+        end
+    end
+    local function refreshTextureVisibility(part,row)
+        if viewmodelTextures[part]~=row then return end
+        local alpha=textureTransparency(part)
+        if alpha~=row.Alpha then
+            row.Alpha=alpha
+            ensureTextures(part,row)
+            for _,texture in ipairs(row.Textures) do
+                if math.abs(texture.Transparency-alpha)>.001 then texture.Transparency=alpha end
+            end
+        end
+        updateMoving(part,row)
+    end
+    local function paintTextures(part,style,hidden)
+        if not style.Enabled or not style.Texture or style.Texture=="" or hidden then
+            removeTextures(part)
+            return
+        end
+        local row=viewmodelTextures[part]
+        if not row then
+            row={Textures={},Connections={},OffsetU=0,OffsetV=0,Alpha=1}
+            viewmodelTextures[part]=row
+            local function changed()refreshTextureVisibility(part,row)end
+            row.Connections={
+                part:GetPropertyChangedSignal("Transparency"):Connect(changed),
+                part:GetPropertyChangedSignal("LocalTransparencyModifier"):Connect(changed),
+                part.AncestryChanged:Connect(changed),
+            }
+        end
+        row.Asset=style.Texture
+        row.Color=style.TextureTint or style.Color
+        row.Animated=style.TextureAnimated==true
+        row.Scale=style.TextureScale;row.Speed=style.TextureSpeed or 0
+        row.Alpha=textureTransparency(part)
+        if not row.Animated then row.OffsetU,row.OffsetV=0,0 end
+        ensureTextures(part,row)
+        for _,texture in ipairs(row.Textures) do
+            if texture.Texture~=row.Asset then texture.Texture=row.Asset end
+            if texture.Color3~=row.Color then texture.Color3=row.Color end
+            if math.abs(texture.Transparency-row.Alpha)>.001 then texture.Transparency=row.Alpha end
+            if texture.StudsPerTileU~=row.Scale then texture.StudsPerTileU=row.Scale end
+            if texture.StudsPerTileV~=row.Scale then texture.StudsPerTileV=row.Scale end
+            if not row.Animated then
+                if texture.OffsetStudsU~=0 then texture.OffsetStudsU=0 end
+                if texture.OffsetStudsV~=0 then texture.OffsetStudsV=0 end
+            end
+        end
+        updateMoving(part,row)
+    end
+    local function removeHighlight(part)
+        local h=highlights[part]
+        if h then
+            if D.HighlightSink then D.HighlightSink(part,nil,true);highlights[part]=nil;return end
+            if D.Elevate then D.Elevate()end
+            h:Destroy();highlights[part]=nil
+        end
+    end
+    local function paintHighlight(part,style,hidden)
+        if not style.Enabled or not style.Highlight then removeHighlight(part);return end
+        if D.HighlightSink then
+            highlights[part]=true;D.HighlightSink(part,style,hidden or part.Transparency>=1);return
+        end
+        if D.Elevate then D.Elevate()end
+        local h=highlights[part]
+        if not h then
+            h=Instance.new("Highlight");h.Name="MomentumViewmodelHighlight"
+            h:SetAttribute("SharkHookWeaponStyle",true)
+            h.Adornee=part;h.OutlineTransparency=1;h.DepthMode=Enum.HighlightDepthMode.AlwaysOnTop
+            h.Parent=D.HighlightParent or model;highlights[part]=h
+        end
+        h.FillColor,h.FillTransparency,h.Enabled=style.Color,style.Alpha,not hidden and part.Transparency<1
+    end
+    local function restoreOffset()
+        if lastMotor and lastMotor.Parent and lastMotor.C0==lastOutput then lastMotor.C0=lastNative end
+        lastMotor,lastOutput,lastNative=nil,nil,nil
+    end
+    local function resolve()
+        local s=V.Settings
+        local mask=0
+        for _,group in ipairs(groups)do
+            local own=s[group.."Enabled"]
+            local held=isHeldGroup(group);local legacy=s.Chams and not held
+            local override=own or s[group.."Override"]
+            local color=override and s[group.."Color"]or s.Color
+            local material=override and s[group.."Material"]or s.Material
+            if held and material=="Glow" then material="Highlight" end
+            local alpha=own and s[group.."Transparency"]or s.Transparency
+            local animated=held and (material=="Plasma" or material=="Arc Veins" or material=="Liquid Chrome")
+            local static=held and (material=="Momentum Xmas" or material=="Frostbite" or material=="Carbon Fiber" or material=="Candy Cane" or material=="Momentum" or material=="Studs")
+            local gloveTexture=group=="Gloves" and (material=="Azure" or material=="Crimson" or material=="Midas")
+            local knifeMidas=group=="Knife"and material=="Midas"
+            static=static or gloveTexture or knifeMidas
+            local textured=animated or static
+            styles[group]={Enabled=own or legacy,Color=(material=="Candy Cane" or material=="Momentum" or gloveTexture or knifeMidas) and Color3.new(1,1,1) or color,Material=animated and Enum.Material.Neon or static and Enum.Material.SmoothPlastic or (material=="Hitboxsonaiser"or material=="Highlight")and Enum.Material.SmoothPlastic or Enum.Material[material],Variant=s[group.."Variant"],Alpha=alpha,
+                Texture=gloveTexture and s.GlovesTexture or (textured and s[group.."Texture"]or nil),
+                TextureScale=gloveTexture and s.GlovesTextureScale or s[group.."TextureScale"]or 1,TextureSpeed=s[group.."TextureSpeed"]or 0,
+                TextureAnimated=animated,TextureTint=(material=="Momentum Xmas" or material=="Candy Cane" or material=="Momentum" or gloveTexture or knifeMidas) and Color3.new(1,1,1) or color,
+                Highlight=material=="Highlight",Reflectance=held and material=="Metal"and s[group.."Reflectance"]or nil,
+                Wireframe=material=="Hitboxsonaiser",Width=s[group.."OutlineWidth"],
+                AlphaTarget=function(original)return original+(1-original)*alpha end}
+            if V.ThirdHidden or own or legacy or s.Hidden and not held
+                or s.NoSleeves and group=="Clothing"or s.NoGloves and group=="Gloves"then mask+=bits[group]end
+        end
+        V.ActiveMask=mask
+    end
+    local function category(part)
+        local node,arms,gloves,clothing=part,false,false,false
+        while node and node~=model do
+            if node.Parent==model and(node.Name=="Weapon"or node.Name=="CurrentWeapon")then return heldGroup end
+            local name=node.Name:lower()
+            if node.Name=="Arms"or limbNames[node.Name]then arms=true end
+            if name:find("glove",1,true)then gloves=true end
+            if name:find("sleeve",1,true)or name=="clothing"or name=="shirt"then clothing=true end
+            node=node.Parent
+        end
+        return gloves and "Gloves"or clothing and "Clothing"or arms and "Arms"or heldGroup
+    end
+    local function needed(group)return bit32.band(V.ActiveMask,bits[group])~=0 end
+    local function untrack(part)
+        local record=nodes[part]
+        if not record then return end
+        nodes[part]=nil;V.Tracked-=1;record.Connection:Disconnect()
+        removeHighlight(part)
+        removeTextures(part)
+        if outlines then outlines:Remove(part)end
+        owned:ReleaseObject(part)
+    end
+    local function update(part,record)
+        record.Revision=V.StyleRevision
+        local group,s=record.Category,V.Settings
+        local style=styles[group]
+        local wire=style.Enabled and style.Wireframe
+        local hide=V.ThirdHidden or s.Hidden and not isHeldGroup(group)
+            or s.NoSleeves and group=="Clothing"or s.NoGloves and group=="Gloves"
+        if part:IsA("BasePart")then
+            paintHighlight(part,style,hide)
+            -- Never pollute the game's Transparency snapshot on weapon switches.
+            if hide or wire then owned:Set(part,"LocalTransparencyModifier",1)
+            elseif style.Enabled and style.Alpha>0 then owned:Set(part,"LocalTransparencyModifier",style.AlphaTarget)
+            else owned:Release(part,"LocalTransparencyModifier")end
+            paintTextures(part,style,hide)
+            if wire then
+                owned:ReleaseMaterial(part)
+                for _,key in ipairs({"Color","TextureID"})do owned:Release(part,key)end
+                assert(outlines,"Part outline module unavailable"):Set(part,group,style.Color,style.Width,not hide)
+            elseif style.Enabled and not style.Highlight then
+                if outlines then outlines:Remove(part)end
+                owned:Set(part,"Color",style.Color);owned:SetMaterial(part,style.Material,style.Variant)
+                if part:IsA("MeshPart")then owned:Set(part,"TextureID","")end
+            else
+                if outlines then outlines:Remove(part)end
+                owned:ReleaseMaterial(part)
+                for _,key in ipairs({"Color","TextureID"})do owned:Release(part,key)end
+            end
+            if style.Enabled and style.Reflectance~=nil then owned:Set(part,"Reflectance",style.Reflectance)else owned:Release(part,"Reflectance")end
+        elseif part:IsA("SpecialMesh")then
+            if style.Enabled and not wire and not style.Highlight then owned:Set(part,"TextureId","")else owned:Release(part,"TextureId")end
+        elseif part:IsA("Decal")or part:IsA("Texture")then
+            if hide or style.Enabled and not style.Highlight then owned:Set(part,"Transparency",1)else owned:Release(part,"Transparency")end
+        elseif part:IsA("SurfaceAppearance")then
+            if style.Enabled and not wire and not style.Highlight then owned:Set(part,"Parent",nil)else owned:Release(part,"Parent")end
+        elseif part:IsA("SurfaceGui")or part:IsA("BillboardGui")or part:IsA("Light")or part:IsA("Highlight")then
+            if hide or wire then owned:Set(part,"Enabled",false)else owned:Release(part,"Enabled")end
+        elseif part:IsA("ParticleEmitter")or part:IsA("Beam")or part:IsA("Trail")then
+            if hide then owned:Set(part,"Transparency",hiddenSequence)else owned:Release(part,"Transparency")end
+        end
+    end
+    local function track(node)
+        if node:GetAttribute("SharkHookWeaponStyle")==true then return end
+        local group=category(node)
+        if not needed(group)then return end
+        local record=nodes[node]
+        if record then
+            if record.Category~=group then record.Category=group;update(node,record)end
+            return
+        end
+        if not(node:IsA("BasePart")or node:IsA("Decal")or node:IsA("Texture")or node:IsA("SurfaceAppearance")
+            or node:IsA("SpecialMesh")or node:IsA("SurfaceGui")or node:IsA("BillboardGui")or node:IsA("Light")
+            or node:IsA("Highlight")or node:IsA("ParticleEmitter")or node:IsA("Beam")or node:IsA("Trail"))then return end
+        record={Category=group};nodes[node]=record;V.Tracked+=1
+        record.Connection=node.Destroying:Connect(function()
+            removeHighlight(node)
+            removeTextures(node)
+            if nodes[node]then nodes[node]=nil;V.Tracked-=1;record.Connection:Disconnect()end
+        end)
+        update(node,record)
+    end
+    local function clearStyle()
+        for part in pairs(highlights)do removeHighlight(part)end
+        for part in pairs(viewmodelTextures)do removeTextures(part)end
+        if added then added:Disconnect();added=nil end
+        for _,record in pairs(nodes)do record.Connection:Disconnect()end
+        table.clear(nodes);V.Tracked=0;trackedMask=0;lastPaintRevision=-1
+        if outlines then outlines:Clear()end
+        owned:ReleaseAll()
+    end
+    local function clear()
+        clearStyle();restoreOffset();model,weapon=nil,nil
+    end
+    function V:Refresh()
+        if not self.Alive then return end
+        local current=D.Weapons and D.Weapons.GetCurrentWeapon()
+        local nextModel=current and current.Viewmodel
+        if nextModel and not nextModel.Parent then nextModel=nil end
+        local nextGroup=heldWeaponGroup(current)
+        if model~=nextModel then clear();model=nextModel
+        elseif heldGroup~=nextGroup then clearStyle()end
+        heldGroup,weapon=nextGroup,current
+        if not model or self.ActiveMask==0 then if added then clearStyle()end;return end
+        local gained=bit32.band(self.ActiveMask,bit32.bnot(trackedMask))~=0
+        if not added then added=model.DescendantAdded:Connect(track);gained=true end
+        trackedMask=self.ActiveMask
+        if gained then for _,node in ipairs(model:GetDescendants())do track(node)end end
+        if lastPaintRevision~=self.StyleRevision then
+            self.StylePasses+=1
+            local list={};for node in pairs(nodes)do list[#list+1]=node end
+            for _,node in ipairs(list)do local record=nodes[node]
+                if record then
+                    if not needed(record.Category)then untrack(node)
+                    elseif record.Revision~=self.StyleRevision then update(node,record)end
+                end
+            end
+            lastPaintRevision=self.StyleRevision
+        end
+    end
+    function V:Configure(settings)
+        local styleChanged=false
+        for key,current in pairs(self.Settings)do
+            local value=settings[key]
+            if value~=nil then
+                if key=="Material"or key:sub(-8)=="Material"then
+                    if (value=="Grid"or value=="Wireframe")then value="Hitboxsonaiser"end
+                    local custom=(key=="WeaponMaterial"or key=="KnifeMaterial")and (value=="Plasma" or value=="Arc Veins" or value=="Momentum Xmas" or value=="Liquid Chrome" or value=="Frostbite" or value=="Carbon Fiber" or value=="Candy Cane" or value=="Momentum" or value=="Studs" or value=="Glow") or key=="KnifeMaterial"and value=="Midas" or key=="GlovesMaterial" and (value=="Azure" or value=="Crimson" or value=="Midas")
+                    if not materials[value] and not custom then value="SmoothPlastic"end
+                end
+                if key:sub(-12)=="OutlineWidth"then value=type(value)=="number"and value==value and math.clamp(value,.002,.06)or current end
+                if current~=value then
+                    self.Settings[key]=value
+                    if key~="PositionEnabled"and key:sub(1,6)~="Offset"then styleChanged=true end
+                end
+            end
+        end
+        if styleChanged then self.StyleRevision+=1;resolve()end
+        self:Refresh()
+        if not self:NeedsFrame()then restoreOffset()end
+    end
+    function V:SetThirdHidden(value)
+        if self.ThirdHidden==value then return end
+        self.ThirdHidden=value;self.StyleRevision+=1;resolve();self:Refresh()
+    end
+    function V:SetThirdOffset(value)
+        self.ThirdOffset=value
+        if not self:NeedsFrame()then restoreOffset()end
+    end
+    function V:NeedsFrame()
+        local s=self.Settings
+        return self.ThirdOffset~=nil or s.PositionEnabled and(s.OffsetX~=0 or s.OffsetY~=0 or s.OffsetZ~=0
+            or s.OffsetPitch~=0 or s.OffsetYaw~=0 or s.OffsetRoll~=0)
+    end
+    function V:Step(allowed,playing)
+        if not allowed or not playing or not self:NeedsFrame()then restoreOffset();return end
+        self:Refresh()
+        local motor=weapon and weapon.RootMotor
+        if not motor or not motor.Parent then restoreOffset();return end
+        local native=motor.C0
+        if motor==lastMotor and native==lastOutput then native=lastNative end
+        local blend=1-math.clamp(weapon.IronSightAmount or weapon.IronSightAlpha or 0,0,1)
+        if type(weapon.ZoomLevel)=="number"and weapon.ZoomLevel>0 then blend=0 end
+        local s=self.Settings
+        local rigid=D.Camera.GetRigidCFrame()
+        local offset=s.PositionEnabled and Vector3.new(s.OffsetX,s.OffsetY,-s.OffsetZ)*blend or Vector3.zero
+        local output=native+rigid:VectorToWorldSpace(offset)+(self.ThirdOffset or Vector3.zero)
+        if s.PositionEnabled and(s.OffsetPitch~=0 or s.OffsetYaw~=0 or s.OffsetRoll~=0)then
+            -- Rotation in the camera's axes around the model's own position (pitch up, yaw left, roll
+            -- counter-clockwise), faded out while aiming like the offset.
+            local turn=CFrame.fromEulerAnglesYXZ(math.rad(s.OffsetPitch*blend),math.rad(s.OffsetYaw*blend),math.rad(s.OffsetRoll*blend))
+            local around=rigid.Rotation*turn*rigid.Rotation:Inverse()
+            output=CFrame.new(output.Position)*around*output.Rotation
+        end
+        if motor.C0~=output then motor.C0=output end
+        lastMotor,lastOutput,lastNative=motor,output,native
+    end
+    local function refreshSafely()
+        local ok, err = pcall(V.Refresh, V)
+        if not ok then V.LastError = tostring(err) end
+    end
+    local changed=D.Weapons and D.Weapons.OnWeaponChanged and D.Weapons.OnWeaponChanged:Connect(function()task.defer(refreshSafely)end)
+    local cameraAdded
+    local function watchCamera()
+        if cameraAdded then cameraAdded:Disconnect();cameraAdded=nil end
+        local current=workspace.CurrentCamera
+        if current then cameraAdded=current.ChildAdded:Connect(function(node)
+            if node:IsA("Model")and node.Name=="Viewmodel"then task.defer(refreshSafely)end
+        end)end
+        task.defer(refreshSafely)
+    end
+    local cameraChanged=workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(watchCamera)
+    resolve();watchCamera()
+    function V:Destroy()
+        if not self.Alive then return end
+        self.Alive=false
+        if changed then changed:Disconnect()end
+        cameraChanged:Disconnect();if cameraAdded then cameraAdded:Disconnect()end;clear();owned:Destroy()
+        if outlines then outlines:Destroy()end
+    end
+    function V:Stats()
+        local count=0;for _ in pairs(highlights)do count+=1 end
+        return{properties=owned.Count,model=model~=nil,tracked=self.Tracked,stylePasses=self.StylePasses,highlights=count}
+    end
+    return V
+end
+    end)()
+    local NewViewmodelOverrides = (function()
+-- Own only cosmetic properties, remember game updates, restore on release.
+return function()
+    local O={Alive=true,Objects={},Count=0}
+    local function write(object,key,record)
+        local value=record.Target
+        if type(value)=="function"then value=value(record.Original)end
+        if object[key]==record.Value and value==record.Computed then return end
+        record.Computed=value
+        record.Value=value
+        if object[key]~=value then
+            record.Busy=true
+            local ok,err=pcall(function()object[key]=value end)
+            record.Busy=false
+            if not ok then error(err)end
+        end
+        -- Roblox stores several numeric properties as floats. Compare later
+        -- notifications with the stored result, not an unrounded Lua number.
+        record.Value=object[key]
+    end
+    local function track(self,object,key,target)
+        local entry=self.Objects[object]
+        if not entry then
+            entry={Properties={}}
+            self.Objects[object]=entry
+            entry.Destroying=object.Destroying:Connect(function()self:Forget(object)end)
+        end
+        local record=entry.Properties[key]
+        if not record then
+            record={Original=object[key],Target=target}
+            entry.Properties[key]=record;self.Count+=1
+            record.Connection=object:GetPropertyChangedSignal(key):Connect(function()
+                if record.Busy or record.Released or entry.Busy then return end
+                local current=object[key]
+                if current==record.Value then return end
+                record.Original=current
+                write(object,key,record)
+            end)
+        else record.Target=target end
+        return record,entry
+    end
+    function O:Set(object,key,target)
+        local record=track(self,object,key,target)
+        write(object,key,record)
+    end
+    function O:GetOriginal(object,key)
+        local entry=self.Objects[object]
+        local record=entry and entry.Properties[key]
+        if record then return record.Original end
+        return object[key]
+    end
+    -- MaterialVariant can change Material automatically. Capture both before any
+    -- write and suppress cross-property callbacks until the pair is consistent.
+    function O:SetMaterial(object,material,variant)
+        local base,entry=track(self,object,"Material",material)
+        local custom=track(self,object,"MaterialVariant",variant or"")
+        entry.Busy=true
+        local ok,err=pcall(function()
+            write(object,"Material",base)
+            write(object,"MaterialVariant",custom)
+            base.Value,custom.Value=object.Material,object.MaterialVariant
+        end)
+        entry.Busy=false
+        if not ok then error(err)end
+    end
+    function O:Release(object,key)
+        local entry=self.Objects[object]
+        local record=entry and entry.Properties[key]
+        if not record then return end
+        entry.Properties[key]=nil;record.Released=true;record.Connection:Disconnect();self.Count-=1
+        if object[key]==record.Value then pcall(function()object[key]=record.Original end)end
+        if next(entry.Properties)==nil then entry.Destroying:Disconnect();self.Objects[object]=nil end
+    end
+    function O:ReleaseMaterial(object)
+        local entry=self.Objects[object]
+        if not entry then return end
+        local restore={}
+        for _,key in ipairs({"Material","MaterialVariant"})do
+            local record=entry.Properties[key]
+            if record then
+                restore[#restore+1]={Key=key,Record=record,Owned=object[key]==record.Value}
+                entry.Properties[key]=nil;record.Released=true;record.Connection:Disconnect();self.Count-=1
+            end
+        end
+        entry.Busy=true
+        for _,value in ipairs(restore)do
+            if value.Owned then pcall(function()object[value.Key]=value.Record.Original end)end
+        end
+        entry.Busy=false
+        if next(entry.Properties)==nil then entry.Destroying:Disconnect();self.Objects[object]=nil end
+    end
+    function O:Forget(object)
+        local entry=self.Objects[object]
+        if not entry then return end
+        self.Objects[object]=nil;entry.Destroying:Disconnect()
+        for _,record in pairs(entry.Properties)do record.Released=true;record.Connection:Disconnect();self.Count-=1 end
+    end
+    function O:ReleaseObject(object)
+        local entry=self.Objects[object]
+        if not entry then return end
+        local restore={}
+        for key,record in pairs(entry.Properties)do
+            restore[#restore+1]={Key=key,Record=record,Owned=object[key]==record.Value}
+            record.Released=true;record.Connection:Disconnect();self.Count-=1
+        end
+        self.Objects[object]=nil;entry.Destroying:Disconnect()
+        -- Restore the base before its variant; all observers are already detached.
+        table.sort(restore,function(a,b)
+            if a.Key=="MaterialVariant"then return false end
+            if b.Key=="MaterialVariant"then return true end
+            return a.Key<b.Key
+        end)
+        for _,value in ipairs(restore)do
+            if value.Owned then pcall(function()object[value.Key]=value.Record.Original end)end
+        end
+    end
+    function O:ReleaseAll()
+        local objects={}
+        for object in pairs(self.Objects)do objects[#objects+1]=object end
+        for _,object in ipairs(objects)do
+            self:ReleaseObject(object)
+        end
+    end
+    function O:Destroy()self:ReleaseAll();self.Alive=false end
+    return O
+end
+    end)()
+    local NewViewmodelOutlines = (function()
+-- Native edges of each part's bounds, independent of the part's visibility.
+-- Adornee follows movement and resizing; no cloned parts or frame callbacks.
+return function(D)
+    D=D or{}
+    local R={Alive=true,Records={},Groups={},Count=0}
+    local function refresh(record)
+        if D.Elevate then D.Elevate()end -- callers in a game actor need a raised identity to touch D.Parent
+        local part=record.Part
+        local visible=record.Enabled and R.Groups[record.Group]~=false and part.Parent~=nil
+            and part.Transparency<.999 and part.Name~="HumanoidRootPart"
+        if visible and not record.Box then
+            local box=Instance.new("SelectionBox");box.Name="MomentumViewmodelOutline"
+            box:SetAttribute("SharkHookCosmetic",true)
+            box.Adornee=part;box.SurfaceTransparency=1;box.Transparency=0
+            box.Parent=D.Parent or part;record.Box=box;R.Count+=1
+        end
+        local box=record.Box
+        if box then
+            if box.Color3~=record.Color then box.Color3=record.Color end
+            if box.LineThickness~=record.Width then box.LineThickness=record.Width end
+            if box.Visible~=visible then box.Visible=visible end
+        end
+    end
+    function R:Set(part,group,color,width,enabled)
+        local record=self.Records[part]
+        if not record then
+            record={Part=part};self.Records[part]=record
+            record.Destroying=part.Destroying:Connect(function()self:Remove(part)end)
+            record.Transparency=part:GetPropertyChangedSignal("Transparency"):Connect(function()refresh(record)end)
+        end
+        record.Group,record.Color,record.Width,record.Enabled=group,color,width,enabled==true
+        refresh(record)
+    end
+    function R:Remove(part)
+        local record=self.Records[part]
+        if not record then return end
+        if D.Elevate then D.Elevate()end
+        self.Records[part]=nil;record.Destroying:Disconnect();record.Transparency:Disconnect()
+        if record.Box then record.Box:Destroy();self.Count-=1 end
+    end
+    function R:Clear(group)
+        local list={}
+        for part,record in pairs(self.Records)do if not group or record.Group==group then list[#list+1]=part end end
+        for _,part in ipairs(list)do self:Remove(part)end
+    end
+    function R:SetVisible(group,value)
+        if self.Groups[group]==value then return end
+        self.Groups[group]=value
+        for _,record in pairs(self.Records)do if record.Group==group then refresh(record)end end
+    end
+    function R:SetColor(group,color)
+        for _,record in pairs(self.Records)do if record.Group==group then
+            record.Color=color;if record.Box and record.Box.Color3~=color then record.Box.Color3=color end
+        end end
+    end
+    function R:Stats()return{boxes=self.Count}end
+    function R:Destroy()if not self.Alive then return end;self.Alive=false;self:Clear()end
+    return R
+end
+    end)()
+local ViewmodelTextureFiles={
+    Momentum="momentum.png",
+    Studs="stud.png",
+    Azure="azure.png",
+    Crimson="crimson.png",
+    Midas="midas.png",
+    Plasma="noise-perlin.png",
+    ["Arc Veins"]="noise-ridged.png",
+    ["Momentum Xmas"]="momentum-xmas-sprite.png",
+    ["Liquid Chrome"]="liquid-chrome.png",
+    Frostbite="frostbite.png",
+    ["Carbon Fiber"]="carbonfiber.png",
+    ["Candy Cane"]="candy-cane.png",
+}
+    local viewmodelVisuals = (function()
+        local function cameraModel()
+            local camera = workspace.CurrentCamera
+            local model = camera and camera:FindFirstChild("Viewmodel")
+            return model and model:IsA("Model") and model or nil
+        end
+        local alive, active = true, false
+        local actorState, nativeSample, sampleAt, nextAttempt, nextLease = nil, nil, -math.huge, 0, 0
+        local readerToken = Http:GenerateGUID(false)
+        local readerSignal = Instance.new("BindableEvent")
+        local readerBridge = [==[
+local signal,token=...
+local env=getgenv()
+local previous=env.MomentumViewmodelReader
+if previous and previous.Stop then previous.Stop() end
+local run=game:GetService("RunService")
+local reader={Alive=true,Token=token,Lease=os.clock()}
+local connection
+function reader.Stop()
+    if not reader.Alive then return end
+    reader.Alive=false
+    if connection then connection:Disconnect();connection=nil end
+    if env.MomentumViewmodelReader==reader then env.MomentumViewmodelReader=nil end
+end
+env.MomentumViewmodelReader=reader
+local weapons
+for _,object in ipairs(getgc(true))do
+    if type(object)=="table" and type(rawget(object,"GetCurrentWeapon"))=="function"
+        and rawget(object,"OnWeaponChanged")then weapons=object;break end
+end
+if not weapons then reader.Stop();return end
+local function sample()
+    local ok,current=pcall(weapons.GetCurrentWeapon)
+    if not ok or type(current)~="table"then signal:Fire(token,"Sample");return end
+    local data=current.Data
+    local model=current.Viewmodel
+    if typeof(model)~="Instance" or not model:IsA("Model") or not model.Parent then
+        signal:Fire(token,"Sample");return
+    end
+    signal:Fire(token,"Sample",model,type(current.Name)=="string"and current.Name or nil,
+        type(data)=="table"and type(data.Type)=="string"and data.Type or nil,
+        type(data)=="table"and type(data.Slot)=="number"and data.Slot or nil)
+end
+local elapsed=0
+connection=run.Heartbeat:Connect(function(dt)
+    if os.clock()-reader.Lease>1.5 then reader.Stop();return end
+    elapsed+=dt
+    if elapsed>=.1 then elapsed=0;sample()end
+end)
+sample()
+]==]
+
+        local readerConnection = connect(readerSignal.Event, function(token, kind, model, name, weaponType, slot)
+            if not alive or not active or token ~= readerToken or kind ~= "Sample" then return end
+            sampleAt = os.clock()
+            nativeSample = typeof(model) == "Instance" and model:IsA("Model") and model.Parent and {
+                Viewmodel = model, Name = name, Data = {Type = weaponType, Slot = slot},
+            } or nil
+        end)
+        local function stopReader()
+            if actorState then
+                local source = string.format("local r=getgenv().MomentumViewmodelReader if r and r.Token==%q then r.Stop() end", readerToken)
+                pcall(actorState.Execute, actorState, source)
+            end
+            actorState, nativeSample, sampleAt = nil, nil, -math.huge
+            readerToken = Http:GenerateGUID(false)
+        end
+        local function syncReader(now)
+            if not active or not alive then return end
+            if actorState then
+                if now - sampleAt > 1.5 then stopReader();nextAttempt = now + 2;return end
+                if now >= nextLease then
+                    nextLease = now + 0.4
+                    local source = string.format("local r=getgenv().MomentumViewmodelReader if r and r.Token==%q then r.Lease=os.clock() end", readerToken)
+                    pcall(actorState.Execute, actorState, source)
+                end
+                return
+            end
+            if now < nextAttempt then return end
+            nextAttempt = now + 2
+            local ok = pcall(function()
+                local handler = assert(game:GetService("ReplicatedStorage"):FindFirstChild("Handler"))
+                local getState = getluastate
+                if type(getState) ~= "function" and type(getgenv) == "function" then
+                    local success, environment = pcall(getgenv)
+                    if success and type(environment) == "table" then getState = environment.getluastate end
+                end
+                assert(type(getState) == "function")
+                actorState = assert(getState(handler))
+                readerToken = Http:GenerateGUID(false)
+                sampleAt, nextLease = now, now + 0.4
+                actorState:Execute(readerBridge, readerSignal, readerToken)
+            end)
+            if not ok then stopReader() end
+        end
+
+        local adapter = {}
+        function adapter.GetCurrentWeapon()
+            if not active or not alive or not supportedGame then return nil end
+            local model = cameraModel()
+            if nativeSample and nativeSample.Viewmodel.Parent and os.clock() - sampleAt <= 0.5
+                and (not model or model == nativeSample.Viewmodel) then return nativeSample end
+            if not model then return nil end
+            return {Viewmodel = model, Name = model:GetAttribute("WeaponName"), CameraFallback = true}
+        end
+        local outlineRenderer = NewViewmodelOutlines({Parent = gui})
+        local renderer = NewViewmodelRenderer({Weapons = adapter, Outlines = outlineRenderer, HighlightParent = gui}, NewViewmodelOverrides)
+        local controller = {Settings = table.clone(renderer.Settings)}
+        local textures, loading = {}, {}
+        local textureGroups = {"Weapon", "Knife", "Gloves"}
+
+        local function requestTexture(material)
+            local filename = ViewmodelTextureFiles[material]
+            if not filename or loading[filename] or textures[filename] then return end
+            loading[filename] = true
+            task.spawn(function()
+                local ok, asset = pcall(function()
+                    local register = getcustomasset or getsynasset
+                    assert(type(register) == "function" and type(writefile) == "function", "Local asset API unavailable")
+                    local assetPath = "momentum_viewmodel_" .. filename
+                    local data = game:HttpGet("https://raw.githubusercontent.com/lowknexx/kontra/main/assets/" .. filename)
+                    assert(type(data) == "string" and data:sub(1, 8) == string.char(137, 80, 78, 71, 13, 10, 26, 10), "Invalid viewmodel texture")
+                    writefile(assetPath, data)
+                    return register(assetPath)
+                end)
+                loading[filename] = nil
+                if not alive or not ok or type(asset) ~= "string" or asset == "" then return end
+                textures[filename] = asset
+                for _, group in ipairs(textureGroups) do
+                    if ViewmodelTextureFiles[controller.Settings[group .. "Material"]] == filename then
+                        controller.Settings[group .. "Texture"] = asset
+                        pcall(renderer.Configure, renderer, {[group .. "Texture"] = asset})
+                    end
+                end
+            end)
+        end
+
+        function controller:Set(key, value)
+            if not alive or self.Settings[key] == nil then return end
+            self.Settings[key] = value
+            local settings = self.Settings
+            active = supportedGame and (settings.ArmsEnabled or settings.GlovesEnabled or settings.ClothingEnabled
+                or settings.WeaponEnabled or settings.KnifeEnabled or settings.Hidden or settings.NoSleeves or settings.NoGloves)
+            if not active and actorState then stopReader() end
+            local changes = {[key] = value}
+            for _, group in ipairs(textureGroups) do
+                if key == group .. "Material" or key == group .. "Enabled" then
+                    local material = settings[group .. "Material"]
+                    local filename = ViewmodelTextureFiles[material]
+                    local asset = filename and textures[filename] or ""
+                    settings[group .. "Texture"] = asset
+                    changes[group .. "Texture"] = asset
+                    if settings[group .. "Enabled"] and filename and asset == "" then requestTexture(material) end
+                end
+            end
+            local ok, err = pcall(renderer.Configure, renderer, changes)
+            if not ok then self.LastError = tostring(err) end
+        end
+
+        local elapsed = 0
+        connect(RunService.Heartbeat, function(dt)
+            if not active or not alive then return end
+            elapsed = elapsed + dt
+            if elapsed < 0.1 then return end
+            elapsed = 0
+            syncReader(os.clock())
+            local ok, err = pcall(renderer.Refresh, renderer)
+            if not ok then controller.LastError = tostring(err) end
+        end)
+        function controller:Destroy()
+            if not alive then return end
+            alive, active = false, false
+            stopReader()
+            readerConnection:Disconnect()
+            readerSignal:Destroy()
+            renderer:Destroy()
+        end
+        return controller
+    end)()
+local NewPredictionBudget = (function()
+-- Motion-sensitive 20 Hz prediction budget. Static throws refresh at 4 Hz.
+-- The physical simulation keeps its original 64 Hz step; only repeated forecasts are throttled.
+return function()
+    local B={Last=-math.huge,Kind=nil}
+    function B:Reset()self.Last=-math.huge;self.Kind=nil;self.Eye=nil end
+    function B:Due(now,kind,eye,strength,velocity)
+        if kind~=self.Kind or not self.Eye then return true end
+        if (eye.Position-self.Eye.Position).Magnitude>6 or eye.LookVector:Dot(self.Eye.LookVector)<.5 then return true end
+        local elapsed=now-self.Last
+        if elapsed<.05 then return false end
+        if elapsed>=.25 then return true end
+        return (eye.Position-self.Eye.Position).Magnitude>.025
+            or eye.LookVector:Dot(self.Eye.LookVector)<.99998
+            or math.abs(strength-self.Strength)>.005
+            or (velocity-self.Velocity).Magnitude>.08
+    end
+    function B:Commit(now,kind,eye,strength,velocity)
+        self.Last,self.Kind,self.Eye,self.Strength,self.Velocity=now,kind,eye,strength,velocity
+    end
+    return B
+end
+end)()
+local NewTrajectoryView = (function()
+-- Cached physics, continuously rendered. No collision queries or GUI allocation here.
+return function()
+    local V={Points={},Target={},Scratch={},Corners={},Active=false,Frames=0}
+    function V:Clear()
+        self.Active=false;self.Kind=nil;self.Ground=nil;self.Normal=nil
+        table.clear(self.Points);table.clear(self.Target)
+    end
+    function V:Set(points,kind,ground,normal,corners,look)
+        local reset=not self.Active or self.Kind~=kind or not self.Target[1]
+            or (points[1]-self.Target[1]).Magnitude>6
+            or look and self.Look and look:Dot(self.Look)<.5
+        local target=self.Target
+        table.clear(target);table.clear(self.Corners)
+        -- Bound draw cost while retaining every actual contact point and the exact endpoint.
+        local stride=math.max(1,math.ceil((#points-1)/96))
+        for i,p in ipairs(points)do
+            if i==1 or i==#points or (i-1)%stride==0 or corners and corners[i]then
+                target[#target+1]=p
+                if corners and corners[i]then self.Corners[#target]=true end
+            end
+        end
+        local display=self.Points
+        if not reset and #display~=#target then
+            local scratch=self.Scratch;table.clear(scratch)
+            for i=1,#target do
+                local at=(i-1)/math.max(1,#target-1)*math.max(0,#display-1)
+                local index=math.floor(at)+1
+                local a,b=display[index]or display[#display],display[index+1]or display[#display]
+                scratch[i]=a:Lerp(b,at-math.floor(at))
+            end
+            self.Points,self.Scratch=scratch,display;display=scratch
+        end
+        for i,p in ipairs(target)do if reset or not display[i]then display[i]=p end end
+        for i=#display,#target+1,-1 do display[i]=nil end
+        self.TargetGround,self.TargetNormal=ground,normal
+        if reset then self.Ground,self.Normal=ground,normal end
+        self.Active,self.Kind=true,kind
+        self.Look=look
+    end
+    function V:Step(dt,start)
+        if not self.Active then return end
+        local alpha=1-math.exp(-math.clamp(dt,0,.1)/.03)
+        local shift=start and start-self.Target[1]
+        if shift and shift.Magnitude>2 then shift=nil end
+        for i,p in ipairs(self.Target)do
+            if shift and not self.Corners[i]then p+=shift*math.max(0,1-(i-1)/math.max(1,#self.Target-1)*3)end
+            self.Points[i]=i==1 and (start or p)or self.Points[i]:Lerp(p,alpha)
+        end
+        local ground=self.TargetGround
+        self.Ground=ground and (self.Ground and (ground-self.Ground).Magnitude<8 and self.Ground:Lerp(ground,alpha)or ground)or nil
+        local normal=self.TargetNormal
+        if normal then
+            local value=self.Normal and self.Normal:Lerp(normal,alpha)or normal
+            self.Normal=value.Magnitude>.001 and value.Unit or normal
+        else self.Normal=nil end
+        self.Frames+=1
+        return self.Points,self.Ground,self.Normal
+    end
+    return V
+end
+end)()
+local RawAttachGrenades = (function()
+-- Kontra grenades: trajectory prediction, grenade ESP (icon, fuse timer) and smoke / fire areas.
+-- Prediction/drawing run in our own state and never call a gameplay throw API.
+-- Weapon metadata for icons is loaded only when icons/areas are enabled.
+--  * Held grenade: the HUD inventory slot whose name is shown (GUI.HUD.Inventory.*.WeaponName).
+--  * Throw + flight: Kontra ports CS:GO's grenade code (its config converts exactly to CS:GO units), so the
+--    prediction re-implements CS:GO's throw (pitch boost, strength, spawn trace, inherited velocity) and fly
+--    physics (half-step gravity, reflection * elasticity, floor dampening, sleep) with Kontra's constants.
+--    Collisions use Roblox Blockcast with the grenade's box size against the map.
+--  * Thrown grenades / areas: world.Debris.Grenades models, Debris.Smoke voxels, Debris.Inferno flames.
+-- Context: {Library, Page}
+return function(Context,CreatePredictionBudget,CreateTrajectoryView)
+    local parent = assert(Context.Parent, "Grenade renderer parent required")
+    local Players = game:GetService("Players")
+    local Run = Context.RunService or game:GetService("RunService")
+    local world=Context.World or workspace
+    local UIS = Context.UserInputService or game:GetService("UserInputService")
+    local clock=Context.Clock or os.clock
+    local RS = game:GetService("ReplicatedStorage")
+    local LocalPlayer = Players.LocalPlayer
+    local G = {Alive = true, Errors = 0, Settings = {
+        Trajectory = false, TrajectoryRadius = true, LineThickness = 3,
+        LineColor = Color3.fromRGB(90, 200, 255),
+        ESP = false, Timers = true, Areas = false, AreaTimers = true,
+    }}
+    local predictionBudget=assert(CreatePredictionBudget,"Grenade prediction budget required")()
+    local trajectoryView=assert(CreateTrajectoryView,"Grenade trajectory renderer required")()
+    G.Frames,G.Predictions,G.LastPredictionMs,G.MaxPredictionMs=0,0,0,0
+    -- Kontra's GameConfiguration (Grenade / GrenadeHE / ...), copied as constants.
+    local K = {
+        Gravity = 27.11652374267578, Elasticity = 0.45, MaxElasticity = 0.9, SleepSpeed = 1.5337400436401367,
+        DampenSpeed = 23.760597229003906, MaxBounces = 20, Box = 0.2775999903678894, ThrowSpeed = 54.00682067871094,
+        PitchBoost = 10, Inherit = 1.38125, SecondaryDampening = 0.3, SecondaryLower = 0.8327999711036682,
+        SecondaryTransition = 1.3, SpawnReach = 1.5268000364303589, SpawnPullBack = 0.4163999855518341,
+        Tick = 1 / 64, Linger = 1.5,
+        RunSpeed = 17.350000381469727, MaxFall = 70, -- HitTagging.MaxWeaponSpeed, Physics.MaxFallingVelocity
+    }
+    -- Per type: weapon name, color, fuse (seconds from the throw), landing radius, area lifetime.
+    local Types = {
+        HE = {Weapon = "HE Grenade", Color = Color3.fromRGB(255, 92, 72), Fuse = 1.3574661016464233, Radius = 24.29},
+        Flash = {Weapon = "Flashbang", Color = Color3.fromRGB(255, 244, 170), Fuse = 1.3574661016464233, Radius = 0},
+        Smoke = {Weapon = "Smoke Grenade", Color = Color3.fromRGB(170, 190, 215), Radius = 8.8832, Area = 17.05},
+        Molotov = {Weapon = "Molotov", Color = Color3.fromRGB(255, 140, 40), Timer = 1.8099547624588013, Radius = 10.41, Area = 7, Impact = true},
+        Incendiary = {Weapon = "Incendiary Grenade", Color = Color3.fromRGB(255, 110, 60), Timer = 1.8099547624588013, Radius = 7.634, Area = 5.5, Impact = true},
+        Decoy = {Weapon = "Decoy Grenade", Color = Color3.fromRGB(120, 230, 140), Radius = 0},
+        -- Not yet learned pin grenade (HE / flash until its detonation sound teaches the mesh): HE / flash fuse.
+        Grenade = {Weapon = "", Color = Color3.fromRGB(230, 230, 230), Radius = 0, Fuse = 1.3574661016464233},
+    }
+    local ByWeapon = {}
+    for kind, info in pairs(Types) do if info.Weapon ~= "" then ByWeapon[info.Weapon] = kind end end
+    local MinFloorNormal = 0.8660253882408142
+    local iconsReady=false
+    local function prepareIcons()
+        if iconsReady or Context.NoGameModules then return end
+        iconsReady=true
+        local folder = RS:FindFirstChild("Shared") and RS.Shared:FindFirstChild("Managers")
+        folder = folder and folder:FindFirstChild("WeaponManager") and folder.WeaponManager:FindFirstChild("Grenades")
+        for _, info in pairs(Types) do
+            local module = folder and info.Weapon ~= "" and folder:FindFirstChild(info.Weapon)
+            local ok, data = pcall(function() return module and require(module) end)
+            local gui = ok and type(data) == "table" and data.GuiInformation
+            if type(gui) == "table" and (gui.Icon or gui.IconHorizontal) then info.Icon = "rbxassetid://" .. tostring(gui.Icon or gui.IconHorizontal) end
+        end
+        Types.Grenade.Icon = Types.HE.Icon
+    end
+    -- Thrown grenade type by the world model's Handle mesh. HE vs flash share a fuse; their meshes are learned
+    -- from the detonation sound (Debris.SourceSounds "Weapons.<name>.Detonate") and saved for next time.
+    local MeshTypes = {["517777587894"] = "Smoke"}
+    local MeshFile = "momentum_grenade_meshes.json"
+    pcall(function()
+        if isfile(MeshFile) then
+            for mesh, kind in pairs(game:GetService("HttpService"):JSONDecode(readfile(MeshFile))) do MeshTypes[mesh] = kind end
+        end
+    end)
+    local function saveMeshes()
+        pcall(function() writefile(MeshFile, game:GetService("HttpService"):JSONEncode(MeshTypes)) end)
+    end
+
+    -- ==================== DRAWING ====================
+    local holder = Instance.new("Folder")
+    holder.Name = "MomentumGrenades"
+    holder.Parent = parent
+    local terrain = world.Terrain
+    local function adorn(class, props)
+        local a = Instance.new(class)
+        a.Adornee, a.AlwaysOnTop, a.Visible = terrain, true, false
+        for k, v in pairs(props) do a[k] = v end
+        a.Parent = holder
+        return a
+    end
+    local lines, shownLines = {}, 0
+    local function line(index)
+        local l = lines[index]
+        if not l then l = adorn("LineHandleAdornment", {ZIndex = 5, Transparency = 0.05}); lines[index] = l end
+        return l
+    end
+    local landing = {
+        Ring = adorn("CylinderHandleAdornment", {Height = 0.05, Transparency = 0.1, ZIndex = 4}),
+        Disc = adorn("CylinderHandleAdornment", {Height = 0.02, Transparency = 0.82, ZIndex = 3}),
+        Dot = adorn("SphereHandleAdornment", {Radius = 0.22, Transparency = 0, ZIndex = 6}),
+    }
+    local function hidePath()
+        for i = 1, shownLines do lines[i].Visible = false end
+        shownLines = 0
+        for _,key in ipairs({"Ring","Disc","Dot"})do landing[key].Visible=false end
+    end
+    local function ring(set, position, normal, radius, color)
+        local cf = CFrame.lookAlong(position + normal * 0.06, normal)
+        set.Ring.CFrame, set.Ring.Radius, set.Ring.InnerRadius, set.Ring.Color3 = cf, radius, math.max(0, radius - 0.18), color
+        set.Disc.CFrame, set.Disc.Radius, set.Disc.Color3 = cf, radius, color
+        set.Ring.Visible, set.Disc.Visible = true, true
+    end
+    local function drawPath(points, kind, ground, groundNormal)
+        local s = G.Settings
+        local info = Types[kind] or Types.Grenade
+        local to = info.Color
+        local color = s.LineColor
+        local used = 0
+        for i = 1, #points - 1 do
+            local a, b = points[i], points[i + 1]
+            local length = (b - a).Magnitude
+            if length > 1e-3 then
+                used += 1
+                local l = line(used)
+                l.CFrame, l.Length, l.Thickness, l.Color3 = CFrame.lookAt(a, b), length, s.LineThickness, color
+                l.Visible = true
+            end
+        end
+        for i = used + 1, shownLines do lines[i].Visible = false end
+        shownLines = used
+        local finish = points[#points]
+        landing.Dot.CFrame, landing.Dot.Color3, landing.Dot.Visible = CFrame.new(finish), to, true
+        -- Temporal smoothing is shared with the path, so marker and line cannot use different cadences.
+        if s.TrajectoryRadius and info.Radius > 0 and ground then
+            ring(landing,ground,groundNormal or Vector3.yAxis,info.Radius,to)
+        else
+            landing.Ring.Visible, landing.Disc.Visible = false, false
+        end
+    end
+    -- One billboard (icon, timer, bar) and one optional ground ring per grenade or area.
+    local cards = {}
+    -- Billboards are adorned to Terrain (identity CFrame) and placed with a world-space offset: nothing is created in
+    -- world, where game scripts could see it.
+    local function newCard(key)
+        local gui = Instance.new("BillboardGui")
+        gui.Adornee, gui.AlwaysOnTop, gui.Size = terrain, true, UDim2.fromOffset(90, 78)
+        gui.LightInfluence, gui.ResetOnSpawn = 0, false
+        gui.Parent = holder
+        local icon = Instance.new("ImageLabel")
+        icon.BackgroundTransparency, icon.Size, icon.Position = 1, UDim2.fromOffset(38, 38), UDim2.new(0.5, -19, 0, 0)
+        icon.ScaleType, icon.Parent = Enum.ScaleType.Fit, gui
+        local name = Instance.new("TextLabel")
+        name.BackgroundTransparency, name.Size, name.Position = 1, UDim2.new(1, 0, 0, 36), UDim2.fromOffset(0, 0)
+        name.Font, name.TextSize, name.TextWrapped = Enum.Font.GothamBold, 13, true
+        name.TextStrokeTransparency, name.Parent = 0.2, gui
+        local text = Instance.new("TextLabel")
+        text.BackgroundTransparency, text.Size, text.Position = 1, UDim2.new(1, 0, 0, 22), UDim2.fromOffset(0, 39)
+        text.Font, text.TextSize, text.TextColor3 = Enum.Font.GothamBold, 19, Color3.new(1, 1, 1)
+        text.TextStrokeTransparency, text.TextStrokeColor3, text.Parent = 0.15, Color3.new(0, 0, 0), gui
+        local track = Instance.new("Frame")
+        track.Size, track.Position, track.BorderSizePixel = UDim2.fromOffset(56, 6), UDim2.new(0.5, -28, 0, 64), 0
+        track.BackgroundColor3, track.BackgroundTransparency, track.Parent = Color3.fromRGB(10, 12, 16), 0.2, gui
+        local bar = Instance.new("Frame")
+        bar.Size, bar.BorderSizePixel, bar.Parent = UDim2.fromScale(1, 1), 0, track
+        local zone = {
+            Ring = adorn("CylinderHandleAdornment", {Height = 0.05, Transparency = 0.15, ZIndex = 2}),
+            Disc = adorn("CylinderHandleAdornment", {Height = 0.02, Transparency = 0.85, ZIndex = 1}),
+        }
+        local card = {Gui = gui, Icon = icon, Name = name, Text = text, Track = track, Bar = bar, Zone = zone}
+        cards[key] = card
+        return card
+    end
+    local function removeCard(key)
+        local card = cards[key]
+        if not card then return end
+        card.Gui:Destroy(); card.Zone.Ring:Destroy(); card.Zone.Disc:Destroy()
+        cards[key] = nil
+    end
+    local function showCard(key, kind, position, remaining, total, waiting, radius)
+        local s = G.Settings
+        local info = Types[kind] or Types.Grenade
+        local card = cards[key] or newCard(key)
+        local offset = position + Vector3.new(0, 1.3, 0)
+        if card.Offset ~= offset then card.Offset = offset; card.Gui.StudsOffsetWorldSpace = offset end
+        local wantCard = (radius and s.AreaTimers) or (not radius and s.ESP)
+        card.Gui.Enabled = wantCard
+        if wantCard then
+            if card.Kind ~= kind then
+                card.Kind = kind
+                card.Icon.Image = info.Icon or ""
+                card.Icon.Visible = info.Icon ~= nil and info.Icon ~= ""
+                card.Name.Text = info.Weapon ~= "" and info.Weapon or kind
+                card.Name.TextColor3 = info.Color
+                card.Name.Visible = not card.Icon.Visible
+                card.Bar.BackgroundColor3, card.Text.TextColor3 = info.Color, info.Color:Lerp(Color3.new(1, 1, 1), 0.45)
+            end
+            local timed = ((radius and s.AreaTimers) or (not radius and s.Timers)) and remaining and total and total > 0
+            card.Text.Text = timed and string.format("%.1fs", math.max(0, remaining)) or (waiting and "..." or "")
+            card.Track.Visible = timed and true or false
+            if timed then card.Bar.Size = UDim2.fromScale(math.clamp(remaining / total, 0, 1), 1) end
+        end
+        if radius and radius > 0 then ring(card.Zone, position, Vector3.yAxis, radius, info.Color)
+        else card.Zone.Ring.Visible, card.Zone.Disc.Visible = false, false end
+    end
+
+    -- ==================== TRAJECTORY ====================
+    -- Kontra keeps CanCollide off on every map part (it collides with its own system) but leaves CanQuery on, so
+    -- casts go against Map.Geometry only, ignoring CanCollide; Map.Zones (trigger volumes) are left out.
+    local params = RaycastParams.new()
+    params.FilterType, params.RespectCanCollide, params.IgnoreWater = Enum.RaycastFilterType.Include, false, true
+    local function refreshFilter()
+        local map = world:FindFirstChild("Map")
+        local geometry = map and map:FindFirstChild("Geometry")
+        params.FilterDescendantsInstances = {geometry or map or world.Terrain}
+    end
+    local boxSize = Vector3.new(K.Box, K.Box, K.Box)
+    local function cast(origin, move)
+        if move.Magnitude < 1e-4 then return nil end
+        return world:Blockcast(CFrame.new(origin), boxSize, move, params)
+    end
+    local function heldGrenade()
+        if Context.HeldGrenade then return Context.HeldGrenade()end
+        local gui = LocalPlayer:FindFirstChild("PlayerGui")
+        local inventory = gui and gui:FindFirstChild("GUI")
+        inventory = inventory and inventory:FindFirstChild("HUD") and inventory.HUD:FindFirstChild("Inventory")
+        local slot = inventory and inventory:FindFirstChild("Grenade")
+        local name = slot and slot:FindFirstChild("WeaponName")
+        if name and slot.Visible and name.TextTransparency < 0.5 then return ByWeapon[name.Text] end
+        return nil
+    end
+    -- Throw strength like CS:GO: left = 1, right = 0, both = 0.5, eased over SecondaryTransition seconds.
+    local strength, eyeVelocity, lastEye, lastEyeAt = 1, Vector3.zero, nil, nil
+    local velocityRoot,lastVelocitySource
+    local function updateInputs(dt, eye)
+        if not Context.Window or not Context.Window.IsOpen then
+            local left = UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+            local right = UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+            local target = (left and right) and 0.5 or (right and 0 or 1)
+            local stepSize = dt / K.SecondaryTransition
+            strength = strength + math.clamp(target - strength, -stepSize, stepSize)
+        end
+        local root=Context.LocalRoot and Context.LocalRoot()
+        if root and (not root.Parent or (root.Position-eye).Magnitude>10)then root=nil end
+        local source=root and root.Position or eye
+        if velocityRoot~=root then lastVelocitySource,lastEyeAt=nil,nil;velocityRoot=root end
+        -- Prefer the rendered local root: camera bob and look offsets are not player velocity.
+        local now = clock()
+        if lastVelocitySource and lastEyeAt and now > lastEyeAt then
+            local elapsed = now - lastEyeAt
+            local v = (source - lastVelocitySource) / elapsed
+            if v.Magnitude > 160 then v = Vector3.zero;eyeVelocity=Vector3.zero end -- teleport / respawn
+            local native=root and root.AssemblyLinearVelocity
+            if native and native.Magnitude>.05 and native.Magnitude<160 then v=native end
+            local flat = Vector3.new(v.X, 0, v.Z)
+            if not root and flat.Magnitude > K.RunSpeed then flat = flat.Unit * K.RunSpeed end
+            v = Vector3.new(flat.X, math.clamp(v.Y, -K.MaxFall, K.MaxFall), flat.Z)
+            eyeVelocity = eyeVelocity:Lerp(v, 1 - math.exp(-elapsed / (root and .035 or .08)))
+        end
+        lastEye,lastVelocitySource,lastEyeAt=eye,source,now
+    end
+    local function inherited()
+        local v = eyeVelocity
+        local flat = Vector3.new(v.X, 0, v.Z)
+        if flat.Magnitude < 0.6 then flat = Vector3.zero end
+        return Vector3.new(flat.X, math.abs(v.Y) < 0.6 and 0 or v.Y, flat.Z)
+    end
+    local function throwStart(eye)
+        local look = eye.LookVector
+        local pitch = math.deg(math.asin(math.clamp(look.Y, -1, 1)))
+        local yaw = math.atan2(-look.X, -look.Z)
+        pitch += K.PitchBoost * (90 - math.abs(pitch)) / 90
+        local forward = CFrame.fromEulerAnglesYXZ(math.rad(pitch), yaw, 0).LookVector
+        local speed = K.ThrowSpeed * (K.SecondaryDampening + (1 - K.SecondaryDampening) * strength)
+        local source = eye.Position + Vector3.new(0, (strength - 1) * K.SecondaryLower, 0)
+        local hit = cast(source, forward * K.SpawnReach)
+        local reach = hit and hit.Distance or K.SpawnReach
+        return source + forward * (reach - K.SpawnPullBack), forward * speed + inherited() * K.Inherit
+    end
+    -- One 64 Hz tick of CS:GO-style toss physics. Returns "impact" with the hit normal on a detonating floor hit.
+    local function tick(p, kind)
+        local v = p.Velocity
+        local newY = v.Y - K.Gravity * K.Tick
+        local move = Vector3.new(v.X * K.Tick, (v.Y + newY) * 0.5 * K.Tick, v.Z * K.Tick)
+        p.Velocity = Vector3.new(v.X, newY, v.Z)
+        local hit = cast(p.Position, move)
+        if not hit then p.Position += move; return end
+        p.Position += move.Unit * hit.Distance
+        local n = hit.Normal
+        if (Types[kind] or Types.Grenade).Impact and n.Y >= MinFloorNormal then p.Done, p.Normal = true, n; return end
+        p.Bounces += 1
+        p.Hits[#p.Hits + 1] = p.Position
+        local e = math.clamp(K.Elasticity, 0, K.MaxElasticity)
+        local bounced = (p.Velocity - n * (p.Velocity:Dot(n) * 2)) * e
+        local speed = bounced.Magnitude
+        if n.Y > 0.7 then
+            if speed > K.DampenSpeed then
+                local along = bounced.Unit:Dot(n)
+                if along > 0.5 then bounced *= (1 - along) + 0.5 end
+            end
+            if bounced.Magnitude < K.SleepSpeed then p.Velocity, p.Done, p.Normal = Vector3.zero, true, n; return end
+            p.Velocity = bounced
+            local rest = bounced * ((1 - hit.Distance / move.Magnitude) * K.Tick)
+            local slide = cast(p.Position, rest)
+            p.Position += slide and rest.Unit * slide.Distance or rest
+        else
+            p.Velocity = speed < K.SleepSpeed and Vector3.zero or bounced
+        end
+        if p.Bounces > K.MaxBounces then p.Velocity, p.Done, p.Normal = Vector3.zero, true, n end
+    end
+    local function predict(kind, eye)
+        refreshFilter()
+        local info = Types[kind] or Types.Grenade
+        local start, velocity = throwStart(eye)
+        local p = {Position = start, Velocity = velocity, Bounces = 0, Hits = {}}
+        local limit = info.Fuse or info.Timer or 6
+        local points,corners = {start},{}
+        local steps = math.ceil(limit / K.Tick)
+        for _ = 1, steps do
+            local previousHits=#p.Hits
+            tick(p, kind)
+            for i=previousHits+1,#p.Hits do
+                if (points[#points]-p.Hits[i]).Magnitude>1e-5 then points[#points+1]=p.Hits[i]end
+                corners[#points]=true
+            end
+            points[#points + 1] = p.Position -- every 64 Hz tick: the line follows the real arc smoothly
+            if p.Done then break end
+        end
+        -- The resting point is drawn as the landing marker, not as a bounce.
+        if p.Done and #p.Hits > 0 and (p.Hits[#p.Hits] - p.Position).Magnitude < 0.3 then table.remove(p.Hits) end
+        -- Ground for the radius: where it lies, or straight below an air burst.
+        local ground,groundNormal
+        local down=world:Raycast(p.Position+Vector3.new(0,.01,0),Vector3.new(0,-40,0),params)
+        if down then ground,groundNormal=down.Position,down.Normal end
+        return points,p.Done==true,p.Hits,ground,groundNormal,corners
+    end
+    G.Predict = predict
+
+    -- ==================== THROWN GRENADES AND AREAS ====================
+    local grenades, areas = {}, {}
+    local function meshKey(model)
+        local handle = model:FindFirstChild("Handle")
+        return handle and handle:IsA("MeshPart") and tostring(handle.MeshId):match("(%d+)$") or nil
+    end
+    local function classify(model)
+        if model:FindFirstChild("Fitil") then return "Molotov" end
+        local key = meshKey(model)
+        return key and MeshTypes[key:sub(-12)] or "Grenade"
+    end
+    local function watch(folder, onAdd, onRemove)
+        if not folder then return {} end
+        for _, child in ipairs(folder:GetChildren()) do task.spawn(onAdd, child) end
+        return {folder.ChildAdded:Connect(onAdd), folder.ChildRemoved:Connect(onRemove)}
+    end
+    local connections, debrisConnections, watchedFolders = {}, {}, {}
+    local activeDebris
+    local function connectAll(list) for _, c in ipairs(list) do debrisConnections[#debrisConnections + 1] = c end end
+    local function clearDebris()
+        for _, connection in ipairs(debrisConnections) do connection:Disconnect() end
+        table.clear(debrisConnections)
+        table.clear(watchedFolders)
+        table.clear(grenades)
+        table.clear(areas)
+        for key in pairs(cards) do removeCard(key) end
+        activeDebris = nil
+    end
+    local function watchChild(debris, name, onAdd, onRemove)
+        local folder = debris:FindFirstChild(name)
+        if not folder or watchedFolders[folder] then return end
+        watchedFolders[folder] = true
+        connectAll(watch(folder, onAdd, onRemove))
+    end
+    -- Attach to the replicated Debris root when it or its feature folders become available.
+    local function attachDebris(debris)
+        if not G.Alive or debris.Parent ~= world then return end
+        if activeDebris ~= debris then
+            clearDebris()
+            activeDebris = debris
+            connectAll({debris.ChildAdded:Connect(function() attachDebris(debris) end)})
+        end
+        watchChild(debris, "Grenades", function(model)
+            if not model:IsA("Model") then return end
+            task.wait() -- parts arrive with the model
+            if not G.Alive or activeDebris ~= debris or not model:IsDescendantOf(debris) then return end
+            grenades[model] = {Model = model, Born = os.clock(), Kind = classify(model), Key = meshKey(model),
+                Last = model:GetPivot().Position}
+        end, function(model)
+            local g = grenades[model]
+            grenades[model] = nil
+            removeCard(model)
+            -- Learn HE vs flash from the detonation sound that appears where the grenade went off.
+            if g and g.Kind == "Grenade" then
+                local key = g.Key or meshKey(model)
+                local sounds = debris:FindFirstChild("SourceSounds")
+                if key and sounds then
+                    for _, s in ipairs(sounds:GetChildren()) do
+                        local name = s.Name:match("^Weapons%.(.-)%.Detonate$")
+                        local kind = name and ByWeapon[name]
+                        if kind and s:IsA("BasePart") and (s.Position - g.Last).Magnitude < 6 then
+                            MeshTypes[key:sub(-12)] = kind; saveMeshes(); break
+                        end
+                    end
+                end
+            end
+        end)
+        -- Areas: each Debris.Smoke / Debris.Inferno folder is one cloud / fire made of parts. The grenade that made
+        -- it (nearest) is marked as gone off, and an unknown mesh learns its type (smoke / incendiary).
+        local function areaWatcher(kind)
+            return function(folder)
+                if not folder:IsA("Folder") then return end
+                local born = os.clock()
+                task.wait(0.1)
+                if not G.Alive or activeDebris ~= debris or not folder:IsDescendantOf(debris) then return end
+                local part = folder:FindFirstChildWhichIsA("BasePart")
+                local area = {Folder = folder, Born = born, Kind = kind, Total = Types[kind].Area}
+                local best, bestDistance
+                if part then
+                    for _, g in pairs(grenades) do
+                        local d = (g.Last - part.Position).Magnitude
+                        if d < 14 and (not bestDistance or d < bestDistance) then best, bestDistance = g, d end
+                    end
+                end
+                if kind == "Molotov" and best and best.Kind ~= "Molotov" then -- no wick: incendiary, burns shorter
+                    area.Kind, area.Total = "Incendiary", Types.Incendiary.Area
+                end
+                if best then
+                    best.Area = area
+                    if best.Kind ~= area.Kind and (best.Kind == "Grenade" or area.Kind == "Incendiary") then
+                        best.Kind = area.Kind
+                        if best.Key then MeshTypes[best.Key:sub(-12)] = area.Kind; saveMeshes() end
+                    end
+                end
+                areas[folder] = area
+            end
+        end
+        watchChild(debris, "Smoke", areaWatcher("Smoke"), function(f) areas[f] = nil; removeCard(f) end)
+        watchChild(debris, "Inferno", areaWatcher("Molotov"), function(f) areas[f] = nil; removeCard(f) end)
+    end
+    if Context.Supported then
+        if world:FindFirstChild("Debris") then task.spawn(attachDebris, world.Debris) end
+        connections[#connections + 1] = world.ChildAdded:Connect(function(child)
+            if child.Name == "Debris" then task.defer(attachDebris, child) end
+        end)
+        connections[#connections + 1] = world.ChildRemoved:Connect(function(child)
+            if child == activeDebris then clearDebris() end
+        end)
+    end
+    local function areaShape(folder, pad)
+        local sum, count, parts = Vector3.zero, 0, {}
+        for _, p in ipairs(folder:GetChildren()) do
+            if p:IsA("BasePart") then sum += p.Position; count += 1; parts[#parts + 1] = p end
+        end
+        if count == 0 then return nil end
+        local center = sum / count
+        local radius = 0
+        for _, p in ipairs(parts) do
+            local d = Vector3.new(p.Position.X - center.X, 0, p.Position.Z - center.Z).Magnitude
+            if d > radius then radius = d end
+        end
+        local low = math.huge
+        for _, p in ipairs(parts) do low = math.min(low, p.Position.Y - p.Size.Y * 0.5) end
+        return Vector3.new(center.X, low, center.Z), radius + pad
+    end
+
+    -- ==================== FRAME LOOP ====================
+    local shapeAt = 0
+    local loop
+    local function onFrame(dt)
+        if not G.Alive then return end
+        local ok, err = pcall(function()
+            local s = G.Settings
+            local camera = world.CurrentCamera
+            if not camera or (Context.Active and not Context.Active()) then
+                hidePath(); predictionBudget:Reset(); trajectoryView:Clear()
+                for key in pairs(cards) do removeCard(key) end
+                return
+            end
+            for model in pairs(grenades) do
+                if not activeDebris or not model:IsDescendantOf(activeDebris) then grenades[model] = nil; removeCard(model) end
+            end
+            for folder in pairs(areas) do
+                if not activeDebris or not folder:IsDescendantOf(activeDebris) then areas[folder] = nil; removeCard(folder) end
+            end
+            local eye = camera.CFrame
+            G.Frames+=1
+            if s.Trajectory then updateInputs(dt, eye.Position)end
+            local now = clock()
+            if s.Trajectory then
+                local kind = heldGrenade()
+                local liveStart
+                if kind and predictionBudget:Due(now,kind,eye,strength,eyeVelocity)then
+                    local started=os.clock()
+                    local points,landed,_,ground,groundNormal,corners=predict(kind,eye)
+                    trajectoryView:Set(points,kind,ground,groundNormal,corners,eye.LookVector)
+                    liveStart=points[1]
+                    G.LastPrediction = {Kind = kind, Finish = points[#points], Landed = landed, At = now, Strength = strength}
+                    G.Predictions+=1;G.LastPredictionMs=(os.clock()-started)*1000;G.MaxPredictionMs=math.max(G.MaxPredictionMs,G.LastPredictionMs)
+                    predictionBudget:Commit(now,kind,eye,strength,eyeVelocity)
+                elseif not kind then hidePath();predictionBudget:Reset();trajectoryView:Clear()end
+                if kind and trajectoryView.Active then
+                    if not liveStart then liveStart=throwStart(eye)end
+                    local points,ground,normal=trajectoryView:Step(dt,liveStart)
+                    drawPath(points,kind,ground,normal)
+                    G.DrawPoints=#points;G.DrawFrames=trajectoryView.Frames
+                end
+            elseif shownLines > 0 or landing.Dot.Visible then hidePath();trajectoryView:Clear()end
+            local seen = {}
+            if s.ESP or s.Areas then for model, g in pairs(grenades) do if model.Parent then g.Last = model:GetPivot().Position end end end
+            if s.ESP then
+                for model, g in pairs(grenades) do
+                    local info = Types[g.Kind] or Types.Grenade
+                    local limit = info.Fuse or info.Timer
+                    -- Gone off: its fuse ran out, or it already made a cloud / fire. The empty model lingers; hide it.
+                    local spent = g.Area ~= nil or (info.Fuse ~= nil and now - g.Born > info.Fuse)
+                    if model.Parent and not spent then
+                        seen[model] = true
+                        if not g.DrawPosition or (g.Last-g.DrawPosition).Magnitude>16 then g.DrawPosition=g.Last
+                        else g.DrawPosition=g.DrawPosition:Lerp(g.Last,1-math.exp(-math.clamp(dt,0,.1)/.025))end
+                        showCard(model,g.Kind,g.DrawPosition,limit and (limit-(now-g.Born)),limit,not limit,nil)
+                    end
+                end
+            end
+            if s.Areas then
+                local reshape = now - shapeAt > 0.2
+                if reshape then shapeAt = now end
+                for folder, a in pairs(areas) do
+                    if reshape or not a.Center then
+                        a.Center, a.Radius = areaShape(folder, a.Kind == "Smoke" and 1.5 or 4.164)
+                    end
+                    if a.Center then
+                        local alpha=1-math.exp(-math.clamp(dt,0,.1)/.06)
+                        a.DrawCenter=a.DrawCenter and a.DrawCenter:Lerp(a.Center,alpha)or a.Center
+                        a.DrawRadius=a.DrawRadius and a.DrawRadius+(a.Radius-a.DrawRadius)*alpha or a.Radius
+                        seen[folder] = true
+                        showCard(folder,a.Kind,a.DrawCenter,a.Total-(now-a.Born),a.Total,false,a.DrawRadius)
+                    end
+                end
+            end
+            for key in pairs(cards) do if not seen[key] then removeCard(key) end end
+        end)
+        if not ok then G.Errors += 1; G.LastError = tostring(err) end
+    end
+    function G:Schedule()
+        local active=self.Alive and Context.Supported and (self.Settings.Trajectory or self.Settings.ESP or self.Settings.Areas)
+        if active and not loop then loop=Run.RenderStepped:Connect(onFrame)
+        elseif not active and loop then
+            loop:Disconnect();loop=nil;hidePath()
+            for key in pairs(cards)do removeCard(key)end
+        end
+    end
+
+    -- ==================== MENU ====================
+    function G:Set(key, value)
+        if self.Settings[key] == nil then return end
+        if self.Settings[key] == value then return end
+        self.Settings[key] = value
+        if Context.Supported and (key=="ESP"or key=="Areas")and value then prepareIcons()end
+        if key == "Trajectory" then
+            predictionBudget:Reset();trajectoryView:Clear();lastEye,lastEyeAt,lastVelocitySource=nil,nil,nil
+            eyeVelocity=Vector3.zero
+            if not value then hidePath()end
+        end
+        self:Schedule()
+    end
+    function G:Destroy()
+        if not self.Alive then return end
+        self.Alive = false
+        self:Schedule()
+        for _, connection in ipairs(connections) do connection:Disconnect() end
+        clearDebris()
+        holder:Destroy()
+    end
+    G:Schedule()
+    return G
+end
+end)()
+    local grenadeVisuals = RawAttachGrenades({
+        Parent = gui,
+        Supported = supportedGame,
+        Active = function() return supportedGame and not launching and not unloading end,
+        Window = setmetatable({}, {__index = function(_, key) if key == "IsOpen" then return menuOpen end end}),
+        LocalRoot = function()
+            local model = scene.LocalModel or (Players.LocalPlayer and Players.LocalPlayer.Character)
+            return model and (model.PrimaryPart or model:FindFirstChild("HumanoidRootPart"))
+        end,
+    }, NewPredictionBudget, NewTrajectoryView)
+        return viewmodelVisuals, grenadeVisuals
+    end)()
+    do
+        local materials = {"SmoothPlastic", "Plastic", "Neon", "ForceField", "Glass", "Metal", "Wireframe", "Highlight"}
+        local weaponMaterials = table.clone(materials)
+        for _, material in ipairs({"Momentum", "Plasma", "Arc Veins", "Momentum Xmas", "Liquid Chrome", "Frostbite", "Carbon Fiber", "Candy Cane", "Studs", "Glow"}) do
+            table.insert(weaponMaterials, material)
+        end
+        local knifeMaterials = table.clone(weaponMaterials)
+        table.insert(knifeMaterials, "Midas")
+        local gloveMaterials = table.clone(materials)
+        for _, material in ipairs({"Azure", "Crimson", "Midas"}) do table.insert(gloveMaterials, material) end
+
+        local function lineWidth(value) return string.format("%.3f st", value / 1000) end
+        local function textureScale(value) return string.format("%.2f st", value / 100) end
+        local function textureSpeed(value) return string.format("%.2f st/s", value / 100) end
+        local function groupPanel(group, title, x, y, options, held, gloves)
+            local height = held and 260 or gloves and 199 or 168
+            local panel = visualCard("Viewmodel", title, x, y, height)
+            addToggle(viewmodelVisuals, "vm_", panel, group .. "Enabled", "Enabled", 31, group .. "Color")
+            addDropdown(viewmodelVisuals, "vm_", panel, group .. "Material", "Material", 56, options)
+            addSlider(viewmodelVisuals, "vm_", panel, group .. "Transparency", "Transparency", 99, 0, 100, 1, percent, 100)
+            addSlider(viewmodelVisuals, "vm_", panel, group .. "OutlineWidth", "Wireframe thickness", 130, 2, 60, 1, lineWidth, 1000)
+            if held or gloves then
+                addSlider(viewmodelVisuals, "vm_", panel, group .. "TextureScale", "Texture scale", 161, 25, 400, 5, textureScale, 100)
+                if held then
+                    addSlider(viewmodelVisuals, "vm_", panel, group .. "TextureSpeed", "Texture speed", 192, 0, 300, 5, textureSpeed, 100)
+                    addSlider(viewmodelVisuals, "vm_", panel, group .. "Reflectance", "Reflectance", 223, 0, 100, 1, percent, 100)
+                end
+            end
+        end
+        groupPanel("Weapon", "Weapon chams", 0, 0, weaponMaterials, true, false)
+        groupPanel("Arms", "Arm chams", 316, 0, materials, false, false)
+        groupPanel("Knife", "Knife chams", 0, 268, knifeMaterials, true, false)
+        groupPanel("Gloves", "Glove chams", 316, 176, gloveMaterials, false, true)
+        groupPanel("Clothing", "Sleeve chams", 0, 536, materials, false, false)
+        local removal = visualCard("Viewmodel", "Viewmodel visibility", 316, 383, 114)
+        addToggle(viewmodelVisuals, "vm_", removal, "Hidden", "Hide arms", 31)
+        addToggle(viewmodelVisuals, "vm_", removal, "NoSleeves", "Remove sleeves", 56)
+        addToggle(viewmodelVisuals, "vm_", removal, "NoGloves", "Remove gloves", 81)
+    end
+
+    do
+        local path = visualCard("Grenades", "Grenade trajectory", 0, 0, 151)
+        addToggle(grenadeVisuals, "grenade_", path, "Trajectory", "Enabled", 31)
+        text(path, "Line color", 13, 56, 218, 24, 12, theme.text)
+        addColor(path, "grenade_LineColor", 56, grenadeVisuals.Settings.LineColor)
+        bind(grenadeVisuals, "LineColor", "grenade_LineColor", decodeColor)
+        addToggle(grenadeVisuals, "grenade_", path, "TrajectoryRadius", "Landing radius", 81)
+        addSlider(grenadeVisuals, "grenade_", path, "LineThickness", "Line thickness", 108, 1, 6, 0.1, function(value)
+            return string.format("%.1f px", value)
+        end)
+        local zones = visualCard("Grenades", "Grenade ESP and zones", 316, 0, 139)
+        addToggle(grenadeVisuals, "grenade_", zones, "ESP", "Grenade icons", 31)
+        addToggle(grenadeVisuals, "grenade_", zones, "Timers", "Detonation timers", 56)
+        addToggle(grenadeVisuals, "grenade_", zones, "Areas", "Smoke and fire zones", 81)
+        addToggle(grenadeVisuals, "grenade_", zones, "AreaTimers", "Zone timers", 106)
+    end
+
     local main = visualCard("Chams", "Chams style", 0, 0, 205)
     addToggle(chams, "chams_", main, "Enabled", "Enabled", 31, "Color")
     addDropdown(chams, "chams_", main, "Mode", "Style", 56, ChamsStyles.Modes)
@@ -8513,6 +10063,8 @@ signal:Fire(token,"Status",ok and "PredictHit observer attached"or tostring(err)
             pcall(chams.Destroy, chams)
             pcall(glowRenderer.Destroy)
             pcall(crosshair.Destroy, crosshair)
+            pcall(viewmodelVisuals.Destroy, viewmodelVisuals)
+            pcall(grenadeVisuals.Destroy, grenadeVisuals)
             soundEsp.Destroy()
             visualFeedback.Destroy()
             table.clear(scene.Targets)
@@ -10135,6 +11687,9 @@ local function applyConfig(encoded, successMessage, shared)
     local restored = {}
     for _, entry in ipairs(config.settings) do
         if type(entry) == "table" and type(entry.key) == "string" then
+            -- Earlier versions stored a type-color override and bounce point settings.
+            if entry.page == "Visuals" and (entry.key == "grenade_GrenadeColor"
+                or entry.key == "grenade_BouncePoints" or entry.key == "grenade_DotColor") then continue end
             local record = settingsByKey[entry.key]
             local limit = entry.page == "Combat" and #combatCategories
                 or entry.page == "Skins" and #skinCategories
@@ -10509,6 +12064,12 @@ local function selectTab(name)
         sideItems[4].title.Text = "Feedback"
         sideItems[4].subtitle.Text = "Tracers and hit effects"
         sideItems[4].button.Visible = true
+        sideItems[5].title.Text = "Viewmodel"
+        sideItems[5].subtitle.Text = "Weapon and arms"
+        sideItems[5].button.Visible = true
+        sideItems[6].title.Text = "Grenades"
+        sideItems[6].subtitle.Text = "Trajectory and zones"
+        sideItems[6].button.Visible = true
     elseif name == "Combat" then
         sideItems[1].title.Text = "Legitbot"
         sideItems[1].subtitle.Text = "Helps your aim"
