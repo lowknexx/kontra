@@ -625,7 +625,7 @@ local function page(name)
             ScrollBarImageColor3 = theme.muted,
             ScrollingDirection = Enum.ScrollingDirection.Y,
         })
-    elseif name == "Movement" then
+    elseif name == "Movement" or name == "World" then
         object = frame(window, 193, 71, 626, 349, theme.bg)
     else
         object = frame(window, 193, 113, 626, 307, theme.bg)
@@ -7316,7 +7316,8 @@ end
             applyText.ZIndex = 17
             local message = text(popup, "Example: #FFFFFF", 10, 57, 176, 20, 10, theme.muted)
             message.ZIndex = 16
-            connect(apply.Activated, function()
+            local function applyColor()
+                if not popup.Parent then return end
                 local value = input.Text:upper():gsub("%s", "")
                 if not value:match("^#") then value = "#" .. value end
                 if not record.validate(value) then message.Text = "Enter six hex digits"; return end
@@ -7324,6 +7325,10 @@ end
                 record.refresh()
                 if activeDropdown == popup then activeDropdown = nil end
                 popup:Destroy()
+            end
+            connect(apply.Activated, applyColor)
+            connect(input.FocusLost, function(enterPressed)
+                if enterPressed then applyColor() end
             end)
         end)
         return record
@@ -8779,12 +8784,19 @@ return function(D,NewOverrides)
     local function clear()
         clearStyle();restoreOffset();model,weapon=nil,nil
     end
+    local function sameWeaponGroup(a,b)
+        if a==b then return true end
+        if not a or not b then return false end
+        local aData,bData=a.Data or {},b.Data or {}
+        return a.Name==b.Name and aData.Type==bData.Type and aData.Slot==bData.Slot
+            and a.CameraFallback==b.CameraFallback
+    end
     function V:Refresh()
         if not self.Alive then return end
         local current=D.Weapons and D.Weapons.GetCurrentWeapon()
         local nextModel=current and current.Viewmodel
         if nextModel and not nextModel.Parent then nextModel=nil end
-        local nextGroup=heldWeaponGroup(current)
+        local nextGroup=model==nextModel and sameWeaponGroup(weapon,current) and heldGroup or heldWeaponGroup(current)
         if model~=nextModel then clear();model=nextModel
         elseif heldGroup~=nextGroup then clearStyle()end
         heldGroup,weapon=nextGroup,current
@@ -9095,10 +9107,44 @@ local ViewmodelTextureFiles={
     ["Candy Cane"]="candy-cane.png",
 }
     local viewmodelVisuals = (function()
-        local function cameraModel()
-            local camera = workspace.CurrentCamera
-            local model = camera and camera:FindFirstChild("Viewmodel")
-            return model and model:IsA("Model") and model or nil
+        -- Live Kontra client: equipped models have pivots within 0.1 st of the camera;
+        -- other identically named Viewmodels are parked 34+ st away. Allow room for animation.
+        local maxViewmodelDistance = 10
+        local function modelDistance(model, camera)
+            if not model or not camera or not model:IsA("Model") or model.Parent ~= camera then return nil end
+            local distance = (model:GetPivot().Position - camera.CFrame.Position).Magnitude
+            if distance ~= distance or distance > maxViewmodelDistance then return nil end
+            return distance
+        end
+        local function cameraModel(camera)
+            if not camera then return nil end
+            local nearest, nearestDistance
+            for _, candidate in ipairs(camera:GetChildren()) do
+                if candidate.Name == "Viewmodel" then
+                    local distance = modelDistance(candidate, camera)
+                    if distance and (not nearestDistance or distance < nearestDistance) then
+                        nearest, nearestDistance = candidate, distance
+                    end
+                end
+            end
+            return nearest
+        end
+        local function equippedHudWeapon()
+            local player = Players.LocalPlayer
+            local playerGui = player and player:FindFirstChild("PlayerGui")
+            local root = playerGui and playerGui:FindFirstChild("GUI")
+            local hud = root and root:FindFirstChild("HUD")
+            local inventory = hud and hud:FindFirstChild("Inventory")
+            if not inventory then return nil end
+            for _, slotName in ipairs({"Melee", "Grenade", "Primary", "Secondary"}) do
+                local slot = inventory:FindFirstChild(slotName)
+                local label = slot and slot:FindFirstChild("WeaponName")
+                if slot and slot:IsA("GuiObject") and slot.Visible and label and label:IsA("TextLabel")
+                    and label.TextTransparency < 0.5 and label.Text ~= "" then
+                    return label.Text, (slotName == "Melee" or slotName == "Grenade") and slotName or nil
+                end
+            end
+            return nil
         end
         local alive, active = true, false
         local actorState, nativeSample, sampleAt, nextAttempt, nextLease = nil, nil, -math.huge, 0, 0
@@ -9111,11 +9157,12 @@ local previous=env.MomentumViewmodelReader
 if previous and previous.Stop then previous.Stop() end
 local run=game:GetService("RunService")
 local reader={Alive=true,Token=token,Lease=os.clock()}
-local connection
+local connection,weaponChanged
 function reader.Stop()
     if not reader.Alive then return end
     reader.Alive=false
     if connection then connection:Disconnect();connection=nil end
+    if weaponChanged then weaponChanged:Disconnect();weaponChanged=nil end
     if env.MomentumViewmodelReader==reader then env.MomentumViewmodelReader=nil end
 end
 env.MomentumViewmodelReader=reader
@@ -9125,33 +9172,51 @@ for _,object in ipairs(getgc(true))do
         and rawget(object,"OnWeaponChanged")then weapons=object;break end
 end
 if not weapons then reader.Stop();return end
-local function sample()
+local lastModel,lastName,lastType,lastSlot,lastSent=nil,nil,nil,nil,-math.huge
+local function sample(force)
+    if not reader.Alive then return end
     local ok,current=pcall(weapons.GetCurrentWeapon)
-    if not ok or type(current)~="table"then signal:Fire(token,"Sample");return end
-    local data=current.Data
-    local model=current.Viewmodel
-    if typeof(model)~="Instance" or not model:IsA("Model") or not model.Parent then
-        signal:Fire(token,"Sample");return
+    local model,name,kind,slot
+    if ok and type(current)=="table"then
+        local data=current.Data
+        if typeof(current.Viewmodel)=="Instance" and current.Viewmodel:IsA("Model") and current.Viewmodel.Parent then
+            model=current.Viewmodel
+            name=type(current.Name)=="string"and current.Name or nil
+            kind=type(data)=="table"and type(data.Type)=="string"and data.Type or nil
+            slot=type(data)=="table"and type(data.Slot)=="number"and data.Slot or nil
+        end
     end
-    signal:Fire(token,"Sample",model,type(current.Name)=="string"and current.Name or nil,
-        type(data)=="table"and type(data.Type)=="string"and data.Type or nil,
-        type(data)=="table"and type(data.Slot)=="number"and data.Slot or nil)
+    local now=os.clock()
+    if force or model~=lastModel or name~=lastName or kind~=lastType or slot~=lastSlot or now-lastSent>=.2 then
+        lastModel,lastName,lastType,lastSlot,lastSent=model,name,kind,slot,now
+        pcall(signal.Fire,signal,token,"Sample",model,name,kind,slot)
+    end
 end
-local elapsed=0
-connection=run.Heartbeat:Connect(function(dt)
-    if os.clock()-reader.Lease>1.5 then reader.Stop();return end
-    elapsed+=dt
-    if elapsed>=.1 then elapsed=0;sample()end
+pcall(function()
+    weaponChanged=weapons.OnWeaponChanged:Connect(function()
+        sample(true)
+        task.defer(sample,true)
+    end)
 end)
-sample()
+connection=run.Heartbeat:Connect(function()
+    if os.clock()-reader.Lease>1.5 then reader.Stop();return end
+    sample(false)
+end)
+sample(true)
 ]==]
 
+        local refreshNow
         local readerConnection = connect(readerSignal.Event, function(token, kind, model, name, weaponType, slot)
             if not alive or not active or token ~= readerToken or kind ~= "Sample" then return end
             sampleAt = os.clock()
+            local previous = nativeSample
             nativeSample = typeof(model) == "Instance" and model:IsA("Model") and model.Parent and {
                 Viewmodel = model, Name = name, Data = {Type = weaponType, Slot = slot},
             } or nil
+            if refreshNow and (not previous or not nativeSample or previous.Viewmodel ~= nativeSample.Viewmodel
+                or previous.Name ~= name or previous.Data.Type ~= weaponType or previous.Data.Slot ~= slot) then
+                refreshNow()
+            end
         end)
         local function stopReader()
             if actorState then
@@ -9193,15 +9258,33 @@ sample()
         local adapter = {}
         function adapter.GetCurrentWeapon()
             if not active or not alive or not supportedGame then return nil end
-            local model = cameraModel()
-            if nativeSample and nativeSample.Viewmodel.Parent and os.clock() - sampleAt <= 0.5
-                and (not model or model == nativeSample.Viewmodel) then return nativeSample end
+            local camera = workspace.CurrentCamera
+            if nativeSample and os.clock() - sampleAt <= 0.5
+                and modelDistance(nativeSample.Viewmodel, camera) then return nativeSample end
+            local model = cameraModel(camera)
             if not model then return nil end
-            return {Viewmodel = model, Name = model:GetAttribute("WeaponName"), CameraFallback = true}
+            local name, weaponType = equippedHudWeapon()
+            return {Viewmodel = model, Name = name, Data = {Type = weaponType}, CameraFallback = true}
         end
         local outlineRenderer = NewViewmodelOutlines({Parent = gui})
         local renderer = NewViewmodelRenderer({Weapons = adapter, Outlines = outlineRenderer, HighlightParent = gui}, NewViewmodelOverrides)
         local controller = {Settings = table.clone(renderer.Settings)}
+        local renderBinding = "MomentumViewmodel_" .. Http:GenerateGUID(false)
+        local renderBound = false
+        refreshNow = function()
+            if not alive or not active then return end
+            local ok, err = pcall(renderer.Refresh, renderer)
+            if not ok then controller.LastError = tostring(err) end
+        end
+        local function setRenderActive(value)
+            if value and not renderBound then
+                RunService:BindToRenderStep(renderBinding, Enum.RenderPriority.Last.Value + 1, refreshNow)
+                renderBound = true
+            elseif not value and renderBound then
+                RunService:UnbindFromRenderStep(renderBinding)
+                renderBound = false
+            end
+        end
         local textures, loading = {}, {}
         local textureGroups = {"Weapon", "Knife", "Gloves"}
 
@@ -9251,6 +9334,7 @@ sample()
             end
             local ok, err = pcall(renderer.Configure, renderer, changes)
             if not ok then self.LastError = tostring(err) end
+            setRenderActive(active)
         end
 
         local elapsed = 0
@@ -9260,12 +9344,11 @@ sample()
             if elapsed < 0.1 then return end
             elapsed = 0
             syncReader(os.clock())
-            local ok, err = pcall(renderer.Refresh, renderer)
-            if not ok then controller.LastError = tostring(err) end
         end)
         function controller:Destroy()
             if not alive then return end
             alive, active = false, false
+            setRenderActive(false)
             stopReader()
             readerConnection:Disconnect()
             readerSignal:Destroy()
@@ -9448,21 +9531,68 @@ return function(Context,CreatePredictionBudget,CreateTrajectoryView)
         a.Parent = holder
         return a
     end
+    local previousTrajectory = CoreGui:FindFirstChild("MomentumGrenadeTrajectory")
+    if previousTrajectory then previousTrajectory:Destroy() end
+    -- Opaque screen-space strokes preserve the selected UI color independently of world lighting.
+    local trajectoryGui = new("ScreenGui", CoreGui, {
+        Name = "MomentumGrenadeTrajectory", ResetOnSpawn = false, IgnoreGuiInset = true,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = parent.DisplayOrder - 1,
+    })
     local lines, shownLines = {}, 0
     local function line(index)
         local l = lines[index]
-        if not l then l = adorn("LineHandleAdornment", {ZIndex = 5, Transparency = 0.05}); lines[index] = l end
+        if not l then
+            l = new("Frame", trajectoryGui, {
+                Name = "TrajectorySegment", AnchorPoint = Vector2.new(0.5, 0.5),
+                BackgroundColor3 = G.Settings.LineColor, BackgroundTransparency = 0,
+                BorderSizePixel = 0, Visible = false, Active = false,
+            })
+            lines[index] = l
+        end
         return l
     end
     local landing = {
         Ring = adorn("CylinderHandleAdornment", {Height = 0.05, Transparency = 0.1, ZIndex = 4}),
         Disc = adorn("CylinderHandleAdornment", {Height = 0.02, Transparency = 0.82, ZIndex = 3}),
-        Dot = adorn("SphereHandleAdornment", {Radius = 0.22, Transparency = 0, ZIndex = 6}),
     }
     local function hidePath()
         for i = 1, shownLines do lines[i].Visible = false end
         shownLines = 0
-        for _,key in ipairs({"Ring","Disc","Dot"})do landing[key].Visible=false end
+        landing.Ring.Visible, landing.Disc.Visible = false, false
+    end
+
+    local function projectSegment(camera, a, b)
+        local viewport = camera.ViewportSize
+        if viewport.X <= 0 or viewport.Y <= 0 then return nil end
+        local nearPlane = 0.05
+        local depthA = -camera.CFrame:PointToObjectSpace(a).Z
+        local depthB = -camera.CFrame:PointToObjectSpace(b).Z
+        if depthA < nearPlane and depthB < nearPlane then return nil end
+        if depthA < nearPlane then
+            a = a:Lerp(b, (nearPlane - depthA) / (depthB - depthA))
+        elseif depthB < nearPlane then
+            b = b:Lerp(a, (nearPlane - depthB) / (depthA - depthB))
+        end
+        local first = camera:WorldToViewportPoint(a)
+        local second = camera:WorldToViewportPoint(b)
+        local origin = Vector2.new(first.X, first.Y)
+        local delta = Vector2.new(second.X - first.X, second.Y - first.Y)
+        local from, to = 0, 1
+        for axis = 1, 2 do
+            local start = axis == 1 and origin.X or origin.Y
+            local change = axis == 1 and delta.X or delta.Y
+            local limit = axis == 1 and viewport.X or viewport.Y
+            if start ~= start or change ~= change or math.abs(start) == math.huge or math.abs(change) == math.huge then return nil end
+            if math.abs(change) < 1e-6 then
+                if start < 0 or start > limit then return nil end
+            else
+                local enter, leave = -start / change, (limit - start) / change
+                if enter > leave then enter, leave = leave, enter end
+                from, to = math.max(from, enter), math.min(to, leave)
+                if from > to then return nil end
+            end
+        end
+        return origin + delta * from, origin + delta * to
     end
     local function ring(set, position, normal, radius, color)
         local cf = CFrame.lookAlong(position + normal * 0.06, normal)
@@ -9470,27 +9600,32 @@ return function(Context,CreatePredictionBudget,CreateTrajectoryView)
         set.Disc.CFrame, set.Disc.Radius, set.Disc.Color3 = cf, radius, color
         set.Ring.Visible, set.Disc.Visible = true, true
     end
-    local function drawPath(points, kind, ground, groundNormal)
+    local function drawPath(camera, points, kind, ground, groundNormal)
         local s = G.Settings
         local info = Types[kind] or Types.Grenade
         local to = info.Color
         local color = s.LineColor
         local used = 0
         for i = 1, #points - 1 do
-            local a, b = points[i], points[i + 1]
-            local length = (b - a).Magnitude
-            if length > 1e-3 then
-                used += 1
-                local l = line(used)
-                l.CFrame, l.Length, l.Thickness, l.Color3 = CFrame.lookAt(a, b), length, s.LineThickness, color
-                l.Visible = true
+            local a, b = projectSegment(camera, points[i], points[i + 1])
+            if a and b then
+                local delta = b - a
+                local length = delta.Magnitude
+                if length > 0.1 then
+                    used += 1
+                    local l = line(used)
+                    local center = (a + b) * 0.5
+                    l.Position = UDim2.fromOffset(center.X, center.Y)
+                    l.Size = UDim2.fromOffset(length + 1, s.LineThickness)
+                    l.Rotation = math.deg(math.atan2(delta.Y, delta.X))
+                    l.BackgroundColor3 = color
+                    l.Visible = true
+                end
             end
         end
         for i = used + 1, shownLines do lines[i].Visible = false end
         shownLines = used
-        local finish = points[#points]
-        landing.Dot.CFrame, landing.Dot.Color3, landing.Dot.Visible = CFrame.new(finish), to, true
-        -- Temporal smoothing is shared with the path, so marker and line cannot use different cadences.
+        -- The optional area radius remains separate from the endpoint-free trajectory.
         if s.TrajectoryRadius and info.Radius > 0 and ground then
             ring(landing,ground,groundNormal or Vector3.yAxis,info.Radius,to)
         else
@@ -9859,10 +9994,10 @@ return function(Context,CreatePredictionBudget,CreateTrajectoryView)
                 if kind and trajectoryView.Active then
                     if not liveStart then liveStart=throwStart(eye)end
                     local points,ground,normal=trajectoryView:Step(dt,liveStart)
-                    drawPath(points,kind,ground,normal)
+                    drawPath(camera,points,kind,ground,normal)
                     G.DrawPoints=#points;G.DrawFrames=trajectoryView.Frames
                 end
-            elseif shownLines > 0 or landing.Dot.Visible then hidePath();trajectoryView:Clear()end
+            elseif shownLines > 0 or landing.Ring.Visible then hidePath();trajectoryView:Clear()end
             local seen = {}
             if s.ESP or s.Areas then for model, g in pairs(grenades) do if model.Parent then g.Last = model:GetPivot().Position end end end
             if s.ESP then
@@ -9913,6 +10048,9 @@ return function(Context,CreatePredictionBudget,CreateTrajectoryView)
         if self.Settings[key] == nil then return end
         if self.Settings[key] == value then return end
         self.Settings[key] = value
+        if key == "LineColor" then
+            for _, segment in ipairs(lines) do segment.BackgroundColor3 = value end
+        end
         if Context.Supported and (key=="ESP"or key=="Areas")and value then prepareIcons()end
         if key == "Trajectory" then
             predictionBudget:Reset();trajectoryView:Clear();lastEye,lastEyeAt,lastVelocitySource=nil,nil,nil
@@ -9927,6 +10065,7 @@ return function(Context,CreatePredictionBudget,CreateTrajectoryView)
         self:Schedule()
         for _, connection in ipairs(connections) do connection:Disconnect() end
         clearDebris()
+        trajectoryGui:Destroy()
         holder:Destroy()
     end
     G:Schedule()
@@ -9983,6 +10122,210 @@ end)()
         addToggle(viewmodelVisuals, "vm_", removal, "Hidden", "Hide arms", 31)
         addToggle(viewmodelVisuals, "vm_", removal, "NoSleeves", "Remove sleeves", 56)
         addToggle(viewmodelVisuals, "vm_", removal, "NoGloves", "Remove gloves", 81)
+    end
+
+    local wetSurface = (function()
+        local controller = {Settings = {
+            Enabled = false, Wetness = 0.65, Tint = Color3.fromRGB(170, 190, 210), TintStrength = 0.35,
+        }}
+        local alive = true
+        local geometry, added, removing
+        local originals = {}
+        local queue, queued, head = {}, {}, 1
+        local revision, queueRevision, nextRefresh, nextGeometryCheck = 0, -1, 0, 0
+
+        local function active()
+            return alive and supportedGame and controller.Settings.Enabled and controller.Settings.Wetness > 0
+        end
+
+        local function findGeometry()
+            local map = workspace:FindFirstChild("Map")
+            return map and map:FindFirstChild("Geometry") or nil
+        end
+
+        local function restoreMaterial(part, record)
+            if record.AppliedMaterial and part.Material == record.AppliedMaterial
+                and part.MaterialVariant == record.AppliedVariant then
+                part.Material = record.Material
+                part.MaterialVariant = record.Variant
+            end
+            record.AppliedMaterial, record.AppliedVariant = nil, nil
+        end
+
+        local function restorePart(part)
+            local record = originals[part]
+            if not record then return end
+            originals[part] = nil
+            if not part.Parent then return end
+            pcall(function()
+                restoreMaterial(part, record)
+                if record.AppliedColor and part.Color == record.AppliedColor then part.Color = record.Color end
+                if record.AppliedReflectance and part.Reflectance == record.AppliedReflectance then
+                    part.Reflectance = record.Reflectance
+                end
+            end)
+        end
+
+        local function restoreAll()
+            for part in pairs(originals) do restorePart(part) end
+        end
+
+
+        local function paintPart(part)
+            if not geometry or not part:IsDescendantOf(geometry) or part.Transparency >= 0.99 then
+                restorePart(part)
+                return
+            end
+            local record = originals[part]
+            if not record then
+                record = {Color = part.Color, Reflectance = part.Reflectance, Material = part.Material, Variant = part.MaterialVariant}
+                originals[part] = record
+            else
+                if record.AppliedColor and part.Color ~= record.AppliedColor then record.Color = part.Color end
+                if record.AppliedReflectance and part.Reflectance ~= record.AppliedReflectance then record.Reflectance = part.Reflectance end
+                if not record.AppliedMaterial or part.Material ~= record.AppliedMaterial or part.MaterialVariant ~= record.AppliedVariant then
+                    record.Material, record.Variant = part.Material, part.MaterialVariant
+                end
+            end
+            if record.Material == Enum.Material.Glass or record.Material == Enum.Material.Neon then
+                restorePart(part)
+                return
+            end
+
+            local settings = controller.Settings
+            local wetness = settings.Wetness
+            local tint = record.Color:Lerp(Color3.new(0, 0, 0), wetness * 0.25)
+                :Lerp(settings.Tint, settings.TintStrength)
+            local reflectance = math.max(record.Reflectance, wetness * 0.65)
+
+            -- Use a reflective finish on visible map geometry, including wood walls and textured objects.
+            -- Keep physical collision materials intact if a map contains collidable geometry.
+            if not part.CanCollide then
+                if part.Material ~= Enum.Material.SmoothPlastic or part.MaterialVariant ~= "" then
+                    part.Material = Enum.Material.SmoothPlastic
+                    record.AppliedMaterial, record.AppliedVariant = part.Material, part.MaterialVariant
+                    part.MaterialVariant = ""
+                end
+                record.AppliedMaterial, record.AppliedVariant = part.Material, part.MaterialVariant
+            else
+                restoreMaterial(part, record)
+            end
+            if part.Color ~= tint then part.Color = tint end
+            record.AppliedColor = part.Color
+            if part.Reflectance ~= reflectance then part.Reflectance = reflectance end
+            record.AppliedReflectance = part.Reflectance
+        end
+
+        local function clearQueue()
+            table.clear(queue)
+            table.clear(queued)
+            head = 1
+        end
+
+        local function enqueue(part)
+            if part:IsA("BasePart") and not queued[part] then
+                queued[part] = true
+                queue[#queue + 1] = part
+            end
+        end
+
+        local function detachGeometry()
+            if added then added:Disconnect(); added = nil end
+            if removing then removing:Disconnect(); removing = nil end
+            geometry = nil
+        end
+
+        local function syncGeometry()
+            local current = active() and findGeometry() or nil
+            if current == geometry then return end
+            detachGeometry()
+            clearQueue()
+            if active() then restoreAll() end
+            geometry = current
+            if geometry then
+                added = geometry.DescendantAdded:Connect(enqueue)
+                removing = geometry.DescendantRemoving:Connect(function(part)
+                    if originals[part] then restorePart(part) end
+                end)
+            end
+            queueRevision = -1
+        end
+
+        local function rebuildQueue()
+            clearQueue()
+            if active() and geometry then
+                local camera = workspace.CurrentCamera
+                local eye = camera and camera.CFrame.Position
+                local farther = {}
+                for _, part in ipairs(geometry:GetDescendants()) do
+                    if part:IsA("BasePart") then
+                        if eye and (part.Position - eye).Magnitude <= 100 then enqueue(part)
+                        else farther[#farther + 1] = part end
+                    end
+                end
+                for _, part in ipairs(farther) do enqueue(part) end
+            else
+                for part in pairs(originals) do enqueue(part) end
+            end
+            queueRevision = revision
+            nextRefresh = os.clock() + 0.15
+        end
+
+        function controller:Set(key, value)
+            if self.Settings[key] == nil or self.Settings[key] == value then return end
+            local wasActive = active()
+            self.Settings[key] = value
+            revision = revision + 1
+            if wasActive ~= active() then
+                syncGeometry()
+                nextRefresh = 0
+            end
+        end
+
+        connect(RunService.Heartbeat, function()
+            if not alive or (not active() and next(originals) == nil and head > #queue) then return end
+            local now = os.clock()
+            if now >= nextGeometryCheck then
+                nextGeometryCheck = now + 0.25
+                syncGeometry()
+            end
+            if queueRevision ~= revision and now >= nextRefresh then rebuildQueue() end
+            local deadline = os.clock() + 0.004
+            local processed = 0
+            while head <= #queue and processed < 512 and os.clock() < deadline do
+                local part = queue[head]
+                head = head + 1
+                queued[part] = nil
+                if active() and geometry and part.Parent then
+                    local ok = pcall(paintPart, part)
+                    if not ok then restorePart(part) end
+                else
+                    restorePart(part)
+                end
+                processed = processed + 1
+            end
+            if head > #queue then clearQueue() end
+        end)
+
+        function controller:Destroy()
+            if not alive then return end
+            alive = false
+            detachGeometry()
+            clearQueue()
+            restoreAll()
+        end
+        return controller
+    end)()
+
+    do
+        local world = page("World")
+        local panel = card(world, "Wet surface", "layers", 0, 306, 38, 158, true)
+        addToggle(wetSurface, "wet_", panel, "Enabled", "Enabled", 31)
+        text(panel, "Surface color", 13, 56, 218, 24, 12, theme.text)
+        addColor(panel, "wet_Tint", 56, wetSurface.Settings.Tint)
+        bind(wetSurface, "Tint", "wet_Tint", decodeColor)
+        addSlider(wetSurface, "wet_", panel, "Wetness", "Wetness", 87, 0, 100, 1, percent, 100)
+        addSlider(wetSurface, "wet_", panel, "TintStrength", "Color strength", 118, 0, 100, 1, percent, 100)
     end
 
     do
@@ -10065,6 +10408,7 @@ end)()
             pcall(crosshair.Destroy, crosshair)
             pcall(viewmodelVisuals.Destroy, viewmodelVisuals)
             pcall(grenadeVisuals.Destroy, grenadeVisuals)
+            pcall(wetSurface.Destroy, wetSurface)
             soundEsp.Destroy()
             visualFeedback.Destroy()
             table.clear(scene.Targets)
@@ -11690,10 +12034,13 @@ local function applyConfig(encoded, successMessage, shared)
             -- Earlier versions stored a type-color override and bounce point settings.
             if entry.page == "Visuals" and (entry.key == "grenade_GrenadeColor"
                 or entry.key == "grenade_BouncePoints" or entry.key == "grenade_DotColor") then continue end
+            if entry.page == "World" and (entry.key == "lightingPreset" or entry.key == "worldBrightness"
+                or entry.key == "worldPreview" or entry.key == "worldModuleA" or entry.key == "worldModuleB"
+                or entry.key == "worldMode") then continue end
             local record = settingsByKey[entry.key]
             local limit = entry.page == "Combat" and #combatCategories
                 or entry.page == "Skins" and #skinCategories
-                or entry.page == "Misc" and 1 or 4
+                or (entry.page == "Misc" or entry.page == "World") and 1 or 4
             if record and record.page == entry.page and entry.key ~= "miscConfigSlot"
                 and entry.key ~= "legitConfig" and type(entry.profile) == "number"
                 and entry.profile % 1 == 0 and entry.profile >= 1 and entry.profile <= limit
@@ -11871,15 +12218,6 @@ do
     end)
 end
 
-local world = page("World")
-a = card(world, "Environment", "globe", 0)
-b = card(world, "World options", "layers", 320)
-dropdown(a, "lightingPreset", "Lighting preset", 50, {"Default", "Daylight", "Night"})
-slider(a, "worldBrightness", "Brightness preview", 111, 0, 100, 50)
-toggle(a, "worldPreview", "Environment preview", 171, false)
-toggle(b, "worldModuleA", "Module A", 52, false)
-toggle(b, "worldModuleB", "Module B", 88, false)
-dropdown(b, "worldMode", "Display mode", 136, {"Standard", "Compact", "Custom"})
 
 local skins = page("Skins")
 local selection = card(skins, "Skin selection", "palette", 0)
@@ -12025,10 +12363,10 @@ local function selectTab(name)
     currentPage = name
     for index, item in ipairs(sideItems) do item.button.Visible = index <= 3 or name == "Visuals" end
     local cards = pageCards[name]
-    profileBar.Visible = name ~= "Misc" and name ~= "Movement" and name ~= "Visuals"
+    profileBar.Visible = name ~= "Misc" and name ~= "Movement" and name ~= "Visuals" and name ~= "World"
     local profileNames = name == "Skins" and skinCategories
         or name == "Combat" and combatCategories
-        or name == "Misc" and {"General"}
+        or (name == "Misc" or name == "World") and {"General"}
         or {"General", "Profile 01", "Profile 02", "Custom"}
     local profileWidth = math.floor(628 / #profileNames)
     selectedProfile = math.min(profileIndexes[name] or 1, #profileNames)
@@ -12076,6 +12414,10 @@ local function selectTab(name)
         sideItems[2].title.Text = "RCS"
         sideItems[2].subtitle.Text = "Controls your recoil"
         sideItems[3].button.Visible = false
+    elseif name == "World" then
+        sideItems[1].title.Text = "Wet surface"
+        sideItems[1].subtitle.Text = "Rain-slick map surfaces"
+        for index = 2, #sideItems do sideItems[index].button.Visible = false end
     elseif name == "Movement" then
         sideItems[1].title.Text = "Quickstop"
         sideItems[1].subtitle.Text = "Enemy visibility braking"
