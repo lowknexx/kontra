@@ -529,7 +529,7 @@ local function chooseSection(index)
     end
     for i, card in ipairs(pageCards[currentPage]) do
         if currentPage == "Combat" then
-            local module = index == 1 and "Legitbot" or "RCS"
+            local module = ({"Legitbot", "RCS", "Aimbot"})[index]
             card.Visible = card:GetAttribute("Module") == module
         elseif currentPage == "Visuals" then
             local module = ({"ESP", "Chams", "Crosshair", "Feedback", "Viewmodel", "Grenades"})[index]
@@ -947,10 +947,27 @@ slider(targeting, "legitVisibility", "Min. Visibility Time", 102, 0, 500, 0, tru
     return tostring(value) .. "ms"
 end, 10)
 
-local aimAssist = combatCard("Legitbot", "Aim Assist", "activity", 320, 181, 96)
+local legitStrengthPanel = combatCard("Legitbot", "Legitbot", "activity", 320, 181, 96)
 local function percentage(value) return tostring(value) .. "%" end
-slider(aimAssist, "legitStrength", "Strength", 31, 1, 50, 12, true, percentage, 1)
-toggle(aimAssist, "legitTeamCheck", "Team check", 62, true, true)
+slider(legitStrengthPanel, "legitStrength", "Strength", 31, 1, 50, 12, true, percentage, 1)
+toggle(legitStrengthPanel, "legitTeamCheck", "Team check", 62, true, true)
+
+do
+    local general = combatCard("Aimbot", "General", "activity", 0, 38, 174)
+    toggle(general, "assistEnable", "Enable", 31, false, true)
+    dropdown(general, "assistAimKey", "Aim Key", 58, {"Key: None", "Mouse Button 1", "Mouse Button 2", "Left Alt"}, "Key: None", true, true)
+    toggle(general, "assistVisualize", "Visualize FOV", 86, false, true)
+    toggle(general, "assistTeamCheck", "Team check", 113, true, true)
+    toggle(general, "assistWallCheck", "Wall check", 140, true, true)
+
+    local lock = combatCard("Aimbot", "Target lock", "crosshair", 320, 38, 174)
+    dropdown(lock, "assistHitbox", "Hitbox", 31, {"Head", "Torso", "Left arm", "Right arm", "Left leg", "Right leg"}, "Head", true)
+    slider(lock, "assistStrength", "Strength", 75, 0, 100, 70, true, percentage, 1)
+    slider(lock, "assistSmoothness", "Smoothness", 104, 0, 100, 25, true, percentage, 1)
+    slider(lock, "assistFOV", "FOV", 133, 0, 30, 8, true, function(value)
+        return string.format("%.1f\194\176", value)
+    end, 0.1)
+end
 
 local function combatSetting(key)
     return state[key]
@@ -982,14 +999,17 @@ local aimVisualization = (function()
 
     connect(RunService.RenderStepped, function()
         local camera = workspace.CurrentCamera
-        circle.Visible = not launching and not unloading and combatSetting("legitVisualize") and camera ~= nil
+        local assist = combatSetting("assistEnable") or (combatSetting("assistVisualize") and not combatSetting("legitEnable"))
+        local visualize = assist and combatSetting("assistVisualize")
+            or not assist and combatSetting("legitVisualize")
+        circle.Visible = not launching and not unloading and visualize and camera ~= nil
         if not circle.Visible then return end
-        local angle = math.clamp(combatSetting("legitFOV"), 0, 30)
+        local angle = math.clamp(combatSetting(assist and "assistFOV" or "legitFOV"), 0, 30)
         local focal = camera.ViewportSize.Y / (2 * math.tan(math.rad(camera.FieldOfView) / 2))
         local diameter = math.max(1, 2 * focal * math.tan(math.rad(angle)))
         circle.Size = UDim2.fromOffset(diameter, diameter)
-        border.Color = swatchColors[combatSetting("legitSwatch1")] or theme.accent
-        circle.BackgroundColor3 = swatchColors[combatSetting("legitSwatch2")] or theme.accent
+        border.Color = assist and theme.accent or swatchColors[combatSetting("legitSwatch1")] or theme.accent
+        circle.BackgroundColor3 = assist and theme.accent or swatchColors[combatSetting("legitSwatch2")] or theme.accent
     end)
 
     return {Destroy = function() overlay:Destroy() end}
@@ -10723,8 +10743,10 @@ local combatMouse = (function()
     local pending = {}
     local owners = {
         Aim = {X = 0, Y = 0},
+        Assist = {X = 0, Y = 0},
         Recoil = {X = 0, Y = 0},
     }
+    local assistProvider
     local focused = true
     local profile = profileIndexes.Combat or 1
 
@@ -10766,8 +10788,8 @@ local combatMouse = (function()
         return true
     end
 
-    local function quantize(axis)
-        local aim, recoil = owners.Aim, owners.Recoil
+    local function quantize(axis, aimOwner)
+        local aim, recoil = owners[aimOwner], owners.Recoil
         local combined = aim[axis] + recoil[axis]
         local total = combined >= 0 and math.ceil(combined - 0.5) or math.floor(combined + 0.5)
         local aimCredit, recoilCredit = math.round(aim[axis]), math.round(recoil[axis])
@@ -10791,11 +10813,12 @@ local combatMouse = (function()
     end)
     connect(Input.WindowFocused, function() focused = true end)
 
-    connect(RunService.RenderStepped, function()
+    connect(RunService.RenderStepped, function(deltaTime)
         syncProfile()
         if not focused or unloading or launching or menuOpen or Input:GetFocusedTextBox()
             or not visualControllers.Supported then
             cancel()
+            if assistProvider then pcall(assistProvider, 0) end
             return
         end
         local aimKey = combatSetting("legitAimKey")
@@ -10805,9 +10828,28 @@ local combatMouse = (function()
             or (aimKey == "Left Alt" and Input:IsKeyDown(Enum.KeyCode.LeftAlt))
         local aimInputPaused = combatSetting("legitDisable") == "Input paused"
             and Input.MouseBehavior ~= Enum.MouseBehavior.LockCenter
-        if not combatSetting("legitEnable") or not aimKeyHeld or aimInputPaused then cancel("Aim") end
+        local assistEnabled = combatSetting("assistEnable")
+        if assistEnabled or not combatSetting("legitEnable") or not aimKeyHeld or aimInputPaused then cancel("Aim") end
         if not combatSetting("rcsEnable") then cancel("Recoil") end
-        if #pending == 0 then return end
+
+        -- Continuous aim contributes its latest frame correction directly, avoiding an accumulating queue.
+        -- Legitbot and Aimbot are mutually exclusive, but both share the same RCS dispatch.
+        local aimOwner = assistEnabled and "Assist" or "Aim"
+        local assistMoved = false
+        if assistEnabled and ready and assistProvider then
+            local ok, dx, dy = pcall(assistProvider, deltaTime)
+            if ok and valid(dx, dy) then
+                local state = owners.Assist
+                state.X, state.Y = state.X + dx, state.Y + dy
+                assistMoved = dx ~= 0 or dy ~= 0
+            else
+                cancel("Assist")
+            end
+        else
+            cancel("Assist")
+            if assistProvider then pcall(assistProvider, 0) end
+        end
+        if #pending == 0 and not assistMoved then return end
 
         local now = os.clock()
         local completed = {}
@@ -10826,7 +10868,7 @@ local combatMouse = (function()
             end
         end
 
-        local dx, dy = quantize("X"), quantize("Y")
+        local dx, dy = quantize("X", aimOwner), quantize("Y", aimOwner)
         if dx ~= 0 or dy ~= 0 then
             local ok, result = pcall(move, dx, dy)
             if not ok or result == false then
@@ -10844,7 +10886,15 @@ local combatMouse = (function()
         end
     end)
 
-    return {Available = ready, Queue = queue, Cancel = cancel}
+    return {
+        Available = ready,
+        Queue = queue,
+        Cancel = cancel,
+        SetAssistProvider = function(provider)
+            assistProvider = provider
+            if not provider then cancel("Assist") end
+        end,
+    }
 end)()
 
 -- Owner-authorized Kontra test integration. Local shot events are preferred
@@ -10896,6 +10946,7 @@ local aimController = (function()
         if not visualControllers.Supported then return false, "Unsupported experience" end
         if not hasMouse then return false, "Executor mousemove unavailable" end
         if not combatSetting("legitEnable") then return false, "Legitbot disabled" end
+        if combatSetting("assistEnable") then return false, "Aimbot enabled" end
         if menuOpen then return false, "Menu was open" end
         if not focused then return false, "Window not focused" end
         if Input:GetFocusedTextBox() then return false, "Text box focused" end
@@ -10925,14 +10976,15 @@ local aimController = (function()
         return not result or result.Instance:IsDescendantOf(model)
     end
 
-    local function candidateParts(pose)
-        local candidates = {}
+    local function candidateParts(pose, selected, fov, teamCheck, wallCheck)
+        local candidates, models = {}, {}
         local counts = {models = 0, team = 0, body = 0, inFov = 0, visible = 0}
-        local selected = combatSetting("legitHitbox")
+        selected = selected or combatSetting("legitHitbox")
+        fov = fov or combatSetting("legitFOV")
+        if teamCheck == nil then teamCheck = combatSetting("legitTeamCheck") end
         local parts = selected == "Multiple" and allParts or bodyGroups[selected] or bodyGroups.Head
         local localTeam = visualControllers.LocalTeam()
-        local teamCheck = combatSetting("legitTeamCheck")
-        local minimumDot = math.cos(math.rad(math.clamp(combatSetting("legitFOV"), 0, 30)))
+        local minimumDot = math.cos(math.rad(math.clamp(fov, 0, 30)))
         for _, target in pairs(visualControllers.ReadTargets()) do
             local model = target.Model
             if not model or not model.Parent or (target.Health and target.Health <= 0) then continue end
@@ -10952,13 +11004,31 @@ local aimController = (function()
                 local dot = pose.LookVector:Dot(offset.Unit)
                 if dot >= minimumDot then
                     counts.inFov = counts.inFov + 1
-                    if visible(pose.Position, part.Position, model) then
-                        candidates[part], counts.visible = dot, counts.visible + 1
+                    if wallCheck == false or visible(pose.Position, part.Position, model) then
+                        candidates[part], models[part], counts.visible = dot, model, counts.visible + 1
                     end
                 end
             end
         end
-        return candidates, counts
+        return candidates, counts, models
+    end
+
+    local function validPart(pose, part, model, selected, fov, teamCheck, wallCheck)
+        if not part or not model or not model.Parent or not part:IsDescendantOf(model)
+            or not visualControllers.PartVisible(model, part) then return false end
+        local parts = selected == "Multiple" and allParts or bodyGroups[selected] or bodyGroups.Head
+        if not table.find(parts, part.Name) then return false end
+        local target = visualControllers.ReadTargets()[model]
+        if not target or (target.Health and target.Health <= 0) then return false end
+        if teamCheck then
+            local localTeam = visualControllers.LocalTeam()
+            if localTeam == nil or target.Team == nil or target.Team == localTeam then return false end
+        end
+        local offset = part.Position - pose.Position
+        local distance = offset.Magnitude
+        if distance ~= distance or distance <= 0.01 or distance > 350 then return false end
+        local minimumDot = math.cos(math.rad(math.clamp(fov, 0, 30)))
+        return pose.LookVector:Dot(offset.Unit) >= minimumDot and (wallCheck == false or visible(pose.Position, part.Position, model))
     end
 
     local function collectVisibility(pose)
@@ -10972,6 +11042,12 @@ local aimController = (function()
         end
         return candidates, now, counts
     end
+    local function projectCorrection(pose, desired, focal)
+        local direction = pose:VectorToObjectSpace(desired)
+        if direction.Z >= -0.0001 then return nil end
+        return direction.X / -direction.Z * focal, -direction.Y / -direction.Z * focal
+    end
+
     local function correction(pose, point, focal, strength, fov)
         local delta = point - pose.Position
         if delta.Magnitude < 0.01 then return nil end
@@ -10980,9 +11056,7 @@ local aimController = (function()
         if angle < 0.0001 or angle > math.rad(fov) then return nil end
         local ratio = math.clamp(strength / 100, 0.01, 0.5)
         local adjusted = forward:Lerp(desired, ratio).Unit
-        local direction = pose:VectorToObjectSpace(adjusted)
-        if direction.Z >= -0.0001 then return nil end
-        return direction.X / -direction.Z * focal, -direction.Y / -direction.Z * focal
+        return projectCorrection(pose, adjusted, focal)
     end
 
     local function resetCorrection()
@@ -11117,14 +11191,107 @@ local aimController = (function()
         end
     end)
 
-    return {Destroy = function()
-        alive = false
-        if localShotConnection then localShotConnection:Disconnect() end
-        table.clear(visibilitySince)
-        resetCorrection()
-    end}
+    return {
+        Candidates = candidateParts,
+        ValidPart = validPart,
+        Project = projectCorrection,
+        Destroy = function()
+            alive = false
+            if localShotConnection then localShotConnection:Disconnect() end
+            table.clear(visibilitySince)
+            resetCorrection()
+        end,
+    }
 end)()
 
+local continuousAim = (function()
+    local alive, focused = true, true
+    local lockedPart, lockedModel, lastCamera
+    local nextSearch, lastProfile, lastHitbox = 0, nil, nil
+
+    local function keyHeld()
+        local key = combatSetting("assistAimKey")
+        if key == "Key: None" then return true end
+        if key == "Mouse Button 1" then return Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) end
+        if key == "Mouse Button 2" then return Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) end
+        if key == "Left Alt" then return Input:IsKeyDown(Enum.KeyCode.LeftAlt) end
+        return false
+    end
+
+    local function release()
+        lockedPart, lockedModel, lastCamera = nil, nil, nil
+        nextSearch = 0
+        combatMouse.Cancel("Assist")
+    end
+
+    local function responseAlpha(strength, smoothness, dt)
+        local weight = math.clamp(strength / 100, 0, 1)
+        local seconds = math.clamp(dt, 0, 0.1)
+        if weight == 0 or seconds == 0 then return 0 end
+        if smoothness <= 0 then return 1 - (1 - weight) ^ (seconds * 60) end
+        local responseTime = math.clamp(smoothness / 100, 0.01, 1) * 0.35
+        return 1 - math.exp(-seconds * weight / responseTime)
+    end
+
+    local function update(dt)
+        if not alive or not focused or unloading or launching or menuOpen or Input:GetFocusedTextBox()
+            or not visualControllers.Supported or not combatMouse.Available
+            or not combatSetting("assistEnable") or not keyHeld()
+            or combatSetting("assistStrength") <= 0 or combatSetting("assistFOV") <= 0
+            or Input.MouseBehavior ~= Enum.MouseBehavior.LockCenter then
+            release()
+            return nil
+        end
+        local camera = workspace.CurrentCamera
+        if not camera or camera.ViewportSize.Y <= 0 then release(); return nil end
+        local profile = profileIndexes.Combat or 1
+        local hitbox = combatSetting("assistHitbox")
+        local fov = combatSetting("assistFOV")
+        local teamCheck = combatSetting("assistTeamCheck")
+        local wallCheck = combatSetting("assistWallCheck")
+        if profile ~= lastProfile or hitbox ~= lastHitbox or (lastCamera and lastCamera ~= camera) then
+            release()
+            lastProfile, lastHitbox = profile, hitbox
+        end
+        lastCamera = camera
+
+        local pose = camera.CFrame
+        if lockedPart and not aimController.ValidPart(pose, lockedPart, lockedModel, hitbox, fov, teamCheck, wallCheck) then
+            release()
+            lastCamera = camera
+        end
+        if not lockedPart then
+            local now = os.clock()
+            if now < nextSearch then return nil end
+            nextSearch = now + 0.05
+            local candidates, _, models = aimController.Candidates(pose, hitbox, fov, teamCheck, wallCheck)
+            local bestDot
+            for part, dot in pairs(candidates) do
+                if bestDot == nil or dot > bestDot then
+                    lockedPart, lockedModel, bestDot = part, models[part], dot
+                end
+            end
+            if not lockedPart then return nil end
+        end
+
+        local delta = lockedPart.Position - pose.Position
+        if delta.Magnitude <= 0.01 then release(); return nil end
+        local alpha = responseAlpha(combatSetting("assistStrength"), combatSetting("assistSmoothness"), dt)
+        if alpha <= 0 then return 0, 0 end
+        local desired = pose.LookVector:Lerp(delta.Unit, alpha).Unit
+        local focal = camera.ViewportSize.Y / (2 * math.tan(math.rad(camera.FieldOfView) * 0.5))
+        return aimController.Project(pose, desired, focal)
+    end
+
+    combatMouse.SetAssistProvider(update)
+    connect(Input.WindowFocusReleased, function() focused = false; release() end)
+    connect(Input.WindowFocused, function() focused = true end)
+    return {Destroy = function()
+        alive = false
+        combatMouse.SetAssistProvider(nil)
+        release()
+    end}
+end)()
 -- Recoil events use the supplied controller's existing event contract:
 -- MomentumLocalRecoil.Event(kind, weaponName, mode, payload).
 -- Kinds: RecoilWeapon, RecoilShot, RecoilSample.
@@ -12413,7 +12580,9 @@ local function selectTab(name)
         sideItems[1].subtitle.Text = "Helps your aim"
         sideItems[2].title.Text = "RCS"
         sideItems[2].subtitle.Text = "Controls your recoil"
-        sideItems[3].button.Visible = false
+        sideItems[3].title.Text = "Aimbot"
+        sideItems[3].subtitle.Text = "Continuous target lock"
+        sideItems[3].button.Visible = true
     elseif name == "World" then
         sideItems[1].title.Text = "Wet surface"
         sideItems[1].subtitle.Text = "Rain-slick map surfaces"
@@ -12574,6 +12743,7 @@ gui.Destroying:Connect(function()
     quickstopController.Destroy()
     visualControllers.Destroy()
     aimVisualization.Destroy()
+    continuousAim.Destroy()
     aimController.Destroy()
     recoilController.Destroy()
     table.clear(savedProfiles)
